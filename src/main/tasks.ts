@@ -12,6 +12,7 @@ import {
   type TaskSummary,
   type ToolState
 } from '../shared/ipc'
+import type { ProviderId } from '../shared/models'
 import { toPlainText } from '../shared/plainText'
 import {
   CLASS_NAMES,
@@ -53,6 +54,7 @@ type TaskRecord = {
   // The chat that brought the agent in. A task saved before there were many chats has none; its
   // chat is found from its Claude session.
   chatId: string | null
+  provider?: ProviderId
   agent: StoredAgent
   description: string
   prompt: string
@@ -91,6 +93,10 @@ const TOOL_STATES: ToolState[] = ['running', 'waiting', 'done', 'failed', 'denie
 
 function str(value: unknown): string | null {
   return typeof value === 'string' ? value : null
+}
+
+function readProvider(value: unknown): ProviderId | undefined {
+  return value === 'claude' || value === 'codex' || value === 'gemini' ? value : undefined
 }
 
 function readActivity(raw: unknown): TaskActivity[] {
@@ -169,11 +175,13 @@ function readRecord(raw: unknown): TaskRecord | null {
   }
   const scope =
     raw.agent.scope === 'project' || raw.agent.scope === 'global' ? raw.agent.scope : null
+  const provider = readProvider(raw.provider)
   return {
     id,
     projectPath,
     sessionId: str(raw.sessionId),
     chatId: str(raw.chatId),
+    ...(provider ? { provider } : {}),
     agent: { name, scope, filePath: str(raw.agent.filePath) },
     description: str(description) ?? '',
     prompt: str(prompt) ?? '',
@@ -312,7 +320,7 @@ async function summary(task: TaskRecord, look: Look): Promise<TaskSummary> {
     endedAt: task.endedAt,
     seen: task.seen,
     chatId,
-    provider: chat?.provider ?? 'claude',
+    provider: task.provider ?? chat?.provider ?? 'claude',
     loot: task.loot,
     xp: task.xp
   }
@@ -325,6 +333,7 @@ export type NewTask = {
   projectPath: string
   sessionId: string | null
   chatId: string | null
+  provider?: ProviderId
   agent: StoredAgent
   description: string
   prompt: string
@@ -334,8 +343,10 @@ export async function startTask(input: NewTask): Promise<void> {
   const list = await load()
   if (find(input.id)) return
   const prompt = cut(input.prompt)
+  const provider = readProvider(input.provider)
   list.push({
     ...input,
+    ...(provider ? { provider } : {}),
     prompt: prompt.text,
     promptTruncated: prompt.truncated,
     status: 'running',
@@ -429,6 +440,10 @@ export async function endTask(
 ): Promise<{ loot: TaskLoot | null; xp: TaskXp | null }> {
   const task = find(taskId)
   if (!task) return { loot: null, xp: null }
+  if (task.status === 'done' || task.status === 'error' || task.status === 'stopped') {
+    pending.delete(taskId)
+    return { loot: task.loot, xp: task.xp }
+  }
   pending.delete(taskId)
   const text = report === null ? null : cut(report)
   task.status = status

@@ -1,6 +1,6 @@
 // Runs the conversation on the Claude Agent SDK. The renderer and preload never import it.
 import { randomUUID, type UUID } from 'crypto'
-import type { WebContents } from 'electron'
+import { BrowserWindow, type WebContents } from 'electron'
 import { access } from 'fs/promises'
 import type {
   CanUseTool,
@@ -28,15 +28,19 @@ import type { TaskLoot, TaskXp } from '../shared/progression'
 import { callBlock, hookBlock, winningAgent } from '../shared/agentGate'
 import { withCall } from '../shared/callAgent'
 import { labelText, toolLabel } from '../shared/toolLabel'
+import { parseRateLimitReset } from '../shared/rateLimits'
 import { noteRateLimit, readAccountFromRun } from './account'
+import { defaultAccountRegistry } from './accountRegistry'
 import { listAgents } from './agents'
 import {
   ensureOpenChat,
+  getChat,
   getChatSession,
   recordMessage,
   setChatSession,
   type ChatRecord
 } from './chats'
+import { sharedExecutionPool, type PoolSnapshot } from './executionPool'
 import { historyItems, type RecordedMessage, type SavedTask } from './history'
 import { DENY_MESSAGE, forIpc, isAgentTool } from './ipcInput'
 import { callFacts } from './loot'
@@ -48,7 +52,7 @@ import { getActiveVoice } from './mascots'
 import { choiceForRun } from './modelChoice'
 import { userContent, type SendImage } from './pastedImages'
 import { recordRunEnd, recordTaskStart } from './progressionStore'
-import { childEnv, claudeExecutable, loadSdk, type Sdk } from './sdk'
+import { childEnv, claudeExecutable, loadSdk, withClaudeConfigDir, type Sdk } from './sdk'
 import { getTestCommand } from './settings'
 import { voiceAppend } from './voice'
 import {
@@ -112,6 +116,9 @@ type Run = {
   chatId: string
   // The provider of the chat this run belongs to. It never changes.
   provider: ProviderId
+  accountId: string | null
+  accountConfigDir: string | null
+  isApiKeyBilling: boolean
   // The reply text so far, until it is kept as a message: a tool card or the end of the run
   // closes it.
   replyBuffer: string
@@ -162,6 +169,24 @@ type PendingPermission = {
 }
 
 let activeRun: Run | null = null
+const activeRunsByChat = new Map<string, Run>()
+
+export function getActiveRunState(chatId?: string | null): {
+  running: boolean
+  requestId: string | null
+  chatId: string | null
+  accountId: string | null
+  pool: PoolSnapshot
+} {
+  const target = (chatId ? activeRunsByChat.get(chatId) : null) ?? activeRun
+  return {
+    running: target !== null || activeRunsByChat.size > 0,
+    requestId: target?.requestId ?? null,
+    chatId: target?.chatId ?? null,
+    accountId: target?.accountId ?? null,
+    pool: sharedExecutionPool.snapshot()
+  }
+}
 
 // What the popup needs to know about runs. Our own small shapes, never SDK messages.
 export type RunWatcher = {
@@ -249,8 +274,10 @@ function errorMessage(err: unknown): string {
 
 function emit(run: Run, event: AgentEvent): void {
   keepReply(run, event)
-  if (!run.sender.isDestroyed()) {
-    run.sender.send(IpcChannel.AgentEvent, event)
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send(IpcChannel.AgentEvent, event)
+    }
   }
 }
 
@@ -360,7 +387,12 @@ async function readTestRun(
   run.testCalls.delete(block.tool_use_id)
   if (state === 'denied' || !run.sessionId) return
   try {
-    const result = await shellResult(resultText(block), block.is_error === true, toolUseResult)
+    const result = await shellResult(
+      resultText(block),
+      block.is_error === true,
+      toolUseResult,
+      run.accountConfigDir
+    )
     if (!result) return
     await recordTestRun({
       projectPath: run.cwd,
@@ -424,8 +456,13 @@ export function answerPermission(permissionId: string, decision: PermissionDecis
 export function stopRun(): void {
   // Nothing more goes into a run that is being stopped: a message sent now waits
   // for the run to finish and starts a new one.
-  activeRun?.input.close()
-  activeRun?.abortController.abort()
+  const runs = new Set<Run>()
+  if (activeRun) runs.add(activeRun)
+  for (const run of activeRunsByChat.values()) runs.add(run)
+  for (const run of runs) {
+    run.input.close()
+    run.abortController.abort()
+  }
   denyAllPending()
 }
 
@@ -492,6 +529,9 @@ function newRun(cwd: string, sender: WebContents): Run {
     cwd,
     chatId: '',
     provider: 'claude',
+    accountId: null,
+    accountConfigDir: null,
+    isApiKeyBilling: false,
     replyBuffer: '',
     sender,
     input: createInputQueue<SDKUserMessage>(),
@@ -520,6 +560,9 @@ function newRun(cwd: string, sender: WebContents): Run {
 function abandonRun(run: Run): void {
   run.input.close()
   if (activeRun === run) activeRun = null
+  if (run.chatId && activeRunsByChat.get(run.chatId) === run) {
+    activeRunsByChat.delete(run.chatId)
+  }
   run.settleReady(false)
   run.settleDone()
 }
@@ -609,6 +652,8 @@ async function startRun(
     const chat = await ensureOpenChat(cwd)
     run.chatId = chat.id
     run.provider = chat.provider
+    run.accountId = chat.accountId ?? null
+    activeRunsByChat.set(chat.id, run)
     if (images.length > 0 && !can(chat.provider, 'images')) {
       abandonRun(run)
       return noImages(chat.provider)
@@ -843,14 +888,16 @@ async function endRunTask(
 async function sessionToResume(sdk: Sdk, run: Run): Promise<string | null> {
   const saved = await getChatSession(run.cwd, run.chatId)
   if (!saved) return null
-  const info = await sdk.getSessionInfo(saved, { dir: run.cwd }).catch(() => undefined)
-  if (info) return saved
-  // getSessionInfo is also undefined for a session it cannot summarize.
-  const messages = await sdk.getSessionMessages(saved, { dir: run.cwd, limit: 1 }).catch(() => [])
-  if (messages.length > 0) return saved
-  await setChatSession(run.cwd, run.chatId, null)
-  emit(run, { requestId: run.requestId, type: 'notice', text: NOT_FOUND_NOTICE })
-  return null
+  return withClaudeConfigDir(run.accountConfigDir, async () => {
+    const info = await sdk.getSessionInfo(saved, { dir: run.cwd }).catch(() => undefined)
+    if (info) return saved
+    // getSessionInfo is also undefined for a session it cannot summarize.
+    const messages = await sdk.getSessionMessages(saved, { dir: run.cwd, limit: 1 }).catch(() => [])
+    if (messages.length > 0) return saved
+    await setChatSession(run.cwd, run.chatId, null)
+    emit(run, { requestId: run.requestId, type: 'notice', text: NOT_FOUND_NOTICE })
+    return null
+  })
 }
 
 // Tells the window where a message sent into a running run stands.
@@ -885,8 +932,28 @@ async function execute(run: Run): Promise<void> {
   let finished = false
   // The thinking block in progress in Claude's own reply, to time it.
   let thinking: { index: number; startedAt: number } | null = null
+  let releasePool: (() => void) | null = null
 
   try {
+    const chat = await getChat(run.cwd, run.chatId).catch(() => null)
+    const registry = await defaultAccountRegistry().catch(() => null)
+    const account = registry
+      ? await registry.resolveAccountForExecution(run.provider, chat?.accountId ?? run.accountId)
+      : null
+    run.accountId = account?.id ?? run.accountId
+    run.accountConfigDir = account && registry ? registry.resolveAccountDir(account) : null
+    run.isApiKeyBilling = account?.billingKind === 'api_key'
+
+    releasePool = await sharedExecutionPool.acquire({
+      runId: run.requestId,
+      accountId: run.accountId ?? `default:${run.provider}`,
+      connectionMethod: account?.connectionMethod,
+      maxAccountConcurrency: account?.maxConcurrency,
+      workspacePath: run.cwd,
+      lockMode: 'write_exclusive',
+      signal: run.abortController.signal
+    })
+
     // The chat's model and thinking choice. AUTO means leave the option out, so
     // Claude Code uses its own default. A saved choice that no longer fits is
     // replaced, with a line saying so once.
@@ -901,6 +968,7 @@ async function execute(run: Run): Promise<void> {
         requestId: run.requestId,
         cwd: run.cwd,
         chatId: run.chatId,
+        accountId: run.accountId,
         choice: run.choice,
         abortController: run.abortController,
         agents: run.agents,
@@ -943,6 +1011,8 @@ async function execute(run: Run): Promise<void> {
 
     const sdk = await loadSdk()
     resumed = await sessionToResume(sdk, run)
+    const isolatedEnv =
+      account && registry ? await registry.buildAccountChildEnv(account, childEnv()) : childEnv()
 
     const options: Options = {
       cwd: run.cwd,
@@ -961,7 +1031,7 @@ async function execute(run: Run): Promise<void> {
           : { type: 'preset', preset: 'claude_code' },
       settingSources: ['user', 'project', 'local'],
       abortController: run.abortController,
-      env: childEnv(),
+      env: isolatedEnv,
       ...claudeExecutable(),
       ...(model !== AUTO ? { model } : {}),
       ...(isEffortLevel(effort) ? { effort } : {}),
@@ -973,7 +1043,7 @@ async function execute(run: Run): Promise<void> {
     const query = sdk.query({ prompt: run.input.iterable, options })
     run.query = query
     // The account is read again whenever a run starts, from this run's own query.
-    readAccountFromRun(query)
+    readAccountFromRun(query, run.accountId)
     for await (const message of query) {
       // Stopped by the user, or aborted below for an auth problem. The SDK can still
       // yield messages that were already in flight, so forward nothing more.
@@ -989,7 +1059,7 @@ async function execute(run: Run): Promise<void> {
           if (message.subtype === 'init') {
             // Not a secret: it names where the credential came from, not the credential.
             console.log(`${stamp()} [agent] apiKeySource: ${message.apiKeySource}`)
-            if (message.apiKeySource !== ACCOUNT_LOGIN_SOURCE) {
+            if (message.apiKeySource !== ACCOUNT_LOGIN_SOURCE && !run.isApiKeyBilling) {
               run.failure = {
                 code: 'api_key_in_use',
                 message: `apiKeySource is ${message.apiKeySource}`
@@ -1012,9 +1082,22 @@ async function execute(run: Run): Promise<void> {
         // The session and weekly numbers for the ACCOUNT screen. Every run, the chat's and
         // the agents', streams through this one loop. Only the numbers are kept: nothing
         // is forwarded to the window and nothing about how the run handles a limit changes.
-        case 'rate_limit_event':
-          noteRateLimit(message.rate_limit_info)
+        case 'rate_limit_event': {
+          noteRateLimit(message.rate_limit_info, run.accountId)
+          if (run.accountId) {
+            const parsed = parseRateLimitReset('', message.rate_limit_info)
+            if (parsed.isRateLimit && parsed.resetAt) {
+              void defaultAccountRegistry()
+                .then((registry) =>
+                  registry.updateAccount(run.accountId!, {
+                    rateLimit: { resetAt: parsed.resetAt!, message: parsed.reason }
+                  })
+                )
+                .catch(() => {})
+            }
+          }
           break
+        }
 
         case 'stream_event': {
           // Only the main conversation. Agents' messages come whole, below.
@@ -1260,6 +1343,10 @@ async function execute(run: Run): Promise<void> {
     if (activeRun === run) {
       activeRun = null
     }
+    if (run.chatId && activeRunsByChat.get(run.chatId) === run) {
+      activeRunsByChat.delete(run.chatId)
+    }
+    releasePool?.()
     // A message Claude never took in is reported before the run's last event, and
     // is not sent again.
     for (const lost of run.messages.undelivered()) reportMessage(run, lost, 'not_delivered')
@@ -1278,6 +1365,17 @@ async function execute(run: Run): Promise<void> {
     if (ended === 'done' || ended === 'stopped') {
       emit(run, { requestId: run.requestId, type: ended })
     } else {
+      if (ended.code === 'rate_limit' && run.accountId) {
+        const parsed = parseRateLimitReset(ended.message)
+        const resetAt = parsed.resetAt ?? Date.now() + 60_000
+        void defaultAccountRegistry()
+          .then((registry) =>
+            registry.updateAccount(run.accountId!, {
+              rateLimit: { resetAt, message: ended.message.slice(0, 200) }
+            })
+          )
+          .catch(() => {})
+      }
       emit(run, { requestId: run.requestId, type: 'error', ...ended })
     }
     notify((w) =>
@@ -1355,7 +1453,14 @@ export async function loadChatHistory(cwd: string, chat: ChatRecord | null): Pro
   if (!saved) return { ...empty, unavailable: chat.messageCount > 0, resume: begun ? 'fresh' : null }
   try {
     const sdk = await loadSdk()
-    const messages = await sdk.getSessionMessages(saved, { dir: cwd })
+    const registry = await defaultAccountRegistry().catch(() => null)
+    const account = registry
+      ? await registry.resolveAccountForExecution(chat.provider, chat.accountId)
+      : null
+    const configDir = account && registry ? registry.resolveAccountDir(account) : undefined
+    const messages = await withClaudeConfigDir(configDir, () =>
+      sdk.getSessionMessages(saved, { dir: cwd })
+    )
     if (messages.length === 0) return { ...empty, unavailable: true, resume: 'fresh' }
     const shown = messages.slice(-HISTORY_LIMIT)
     const listed = await listAgents()

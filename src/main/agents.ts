@@ -32,6 +32,7 @@ import {
   storePickedIcon
 } from './agentIcons'
 import { forgetRole, loadRoles, saveRole } from './agentRoles'
+import { forgetAgentRouting, moveAgentRouting } from './agentRouting'
 import { normalizePath } from './pathMap'
 import { forgetProgress, moveProgress } from './progressionStore'
 import { createFileSafely, writeFileSafely } from './safeWrite'
@@ -78,10 +79,13 @@ async function run<T extends object>(task: () => Promise<T>): Promise<AgentsResu
   }
 }
 
+// Capture CLAUDE_CONFIG_DIR at startup so temporary per-account session swaps via
+// withClaudeConfigDir never shift the global agents directory out from under UI CRUD.
+const STARTUP_CLAUDE_CONFIG_DIR = process.env['CLAUDE_CONFIG_DIR']?.trim() || null
+
 // Claude Code keeps its global files in CLAUDE_CONFIG_DIR when it is set.
 function globalAgentsDir(): string {
-  const configDir = process.env['CLAUDE_CONFIG_DIR']?.trim()
-  return join(configDir ? resolve(configDir) : join(homedir(), '.claude'), 'agents')
+  return join(STARTUP_CLAUDE_CONFIG_DIR ? resolve(STARTUP_CLAUDE_CONFIG_DIR) : join(homedir(), '.claude'), 'agents')
 }
 
 function folders(): AgentFolders {
@@ -416,8 +420,11 @@ export function updateAgent(
       return target
     })
     await saveRole(path, filePath, draft.role)
-    // Moved to the other scope: its XP goes with it, like its icon and role.
-    if (filePath !== path) await moveProgress(path, filePath)
+    // Moved to the other scope: its XP and routing go with it, like its icon and role.
+    if (filePath !== path) {
+      await moveProgress(path, filePath)
+      await moveAgentRouting(path, filePath)
+    }
     return { filePath }
   })
 }
@@ -429,6 +436,7 @@ export function removeAgent(rawPath: unknown): Promise<AgentsResult> {
     await forgetIcon(path)
     await forgetRole(path)
     await forgetProgress(path)
+    await forgetAgentRouting(path)
     return {}
   })
 }

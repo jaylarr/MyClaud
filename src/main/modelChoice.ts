@@ -23,8 +23,8 @@ import { firstSignedInProvider, startChoice } from './startChoice'
 const FAILED_LIST = "Couldn't load the model list."
 const MAX_MODEL_LENGTH = 200
 
-export async function listModels(cwd: string): Promise<ModelsResult> {
-  const loaded = await getModels(cwd)
+export async function listModels(cwd: string, accountId?: string | null): Promise<ModelsResult> {
+  const loaded = await getModels(cwd, accountId)
   return loaded.ok ? { ok: true, ...loaded.lists } : { ok: false, message: FAILED_LIST }
 }
 
@@ -44,7 +44,7 @@ async function checkedChoice(cwd: string): Promise<{
   const saved: ModelChoice = chat?.model
     ? { model: chat.model, effort: chat.effort ?? AUTO }
     : await startChoice(provider, cwd)
-  const loaded = await getModels(cwd)
+  const loaded = await getModels(cwd, chat?.accountId)
   const start = (await getProviderDefault(provider))?.model
   const { choice, notices } = resolveProviderChoice(
     saved,

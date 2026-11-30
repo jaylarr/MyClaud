@@ -8,7 +8,8 @@ import {
   ipcMain,
   screen,
   type IpcMainEvent,
-  type IpcMainInvokeEvent
+  type IpcMainInvokeEvent,
+  type WebContents
 } from 'electron'
 import { is } from '@electron-toolkit/utils'
 import {
@@ -260,7 +261,16 @@ function watch(): void {
 // --- Acts from the popup page ------------------------------------------------
 
 function fromPopup(event: IpcMainInvokeEvent | IpcMainEvent): boolean {
-  return alive(popup) && event.sender === popup.webContents
+  return (
+    alive(popup) &&
+    !event.sender.isDestroyed() &&
+    event.sender === popup.webContents &&
+    event.senderFrame === event.sender.mainFrame
+  )
+}
+
+export function isPopupWebContents(webContents: WebContents): boolean {
+  return alive(popup) && popup.webContents === webContents
 }
 
 // OPEN: the main window to the front, restored if minimized, on the right screen.
@@ -393,12 +403,15 @@ function createPopupWindow(): BrowserWindow {
       preload: join(__dirname, '../preload/popup.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true,
+      devTools: is.dev
     }
   })
   window.setMenu(null)
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
+  window.webContents.on('will-redirect', (event) => event.preventDefault())
+  window.webContents.on('will-attach-webview', (event) => event.preventDefault())
 
   // Alt+F4 on the popup: it only closes with the main window. A finished or error
   // popup counts as dismissed; a request stays until it is answered.

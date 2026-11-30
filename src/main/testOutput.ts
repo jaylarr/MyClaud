@@ -12,8 +12,8 @@ const MAX_SAVED_OUTPUT = 5 * 1024 * 1024
 const EXIT_LINE = /^Exit code (\d+)\r?\n?/
 const SAVED_AT = /Full output saved to: (.+?)\r?\n/
 
-function claudeDir(): string {
-  const configDir = process.env['CLAUDE_CONFIG_DIR']?.trim()
+function claudeDir(explicitConfigDir?: string | null): string {
+  const configDir = explicitConfigDir?.trim() || process.env['CLAUDE_CONFIG_DIR']?.trim()
   return configDir ? resolve(configDir) : join(homedir(), '.claude')
 }
 
@@ -24,10 +24,13 @@ function isInside(folder: string, path: string): boolean {
 
 // Only a file Claude Code saved itself: under <claude dir>/projects/, in a tool-results
 // folder, at most 5 MB.
-async function readSavedOutput(raw: string): Promise<string | null> {
+async function readSavedOutput(
+  raw: string,
+  claudeConfigDir?: string | null
+): Promise<string | null> {
   try {
     const path = await realpath(resolve(raw.trim()))
-    const projects = await realpath(join(claudeDir(), 'projects'))
+    const projects = await realpath(join(claudeDir(claudeConfigDir), 'projects'))
     if (!isInside(projects, path) || !path.split(sep).includes('tool-results')) return null
     const info = await stat(path)
     if (!info.isFile() || info.size > MAX_SAVED_OUTPUT) return null
@@ -43,7 +46,8 @@ export type ShellResult = { output: string; exitCode: number }
 export async function shellResult(
   text: string,
   isError: boolean,
-  toolUseResult: unknown
+  toolUseResult: unknown,
+  claudeConfigDir?: string | null
 ): Promise<ShellResult | null> {
   const structured = (
     typeof toolUseResult === 'object' && toolUseResult !== null ? toolUseResult : {}
@@ -58,7 +62,7 @@ export async function shellResult(
       typeof structured.persistedOutputPath === 'string'
         ? structured.persistedOutputPath
         : (SAVED_AT.exec(output)?.[1] ?? null)
-    const saved = path ? await readSavedOutput(path) : null
+    const saved = path ? await readSavedOutput(path, claudeConfigDir) : null
     // Without the file the preview is all there is; the parser never reads a missing
     // summary as zero failures.
     if (saved !== null) output = saved

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'child_process'
+import { type ChildProcess } from 'child_process'
 import { randomBytes } from 'crypto'
 import { app, shell } from 'electron'
 import { statSync } from 'fs'
@@ -29,6 +29,7 @@ import {
   type ProviderErrorCode
 } from '../shared/logins'
 import { PROVIDERS, maskKey } from '../shared/providers'
+import { defaultAccountRegistry } from './accountRegistry'
 import { withoutDeadCaFiles } from './caEnv'
 import { isObject, readJsonFile, serialQueue, writeJsonFile } from './jsonFile'
 import {
@@ -38,6 +39,11 @@ import {
   setFixture,
   type FixtureState
 } from './loginsFixtures'
+import {
+  resolveWindowsExecutable,
+  spawnSafeProcess,
+  terminateProcessTree
+} from './winSpawn'
 
 type StoredAuth = {
   codexApiKey: string | null
@@ -52,17 +58,17 @@ const EMPTY_AUTH: StoredAuth = {
 // OAuth2 scopes and redirect targets used by @google/gemini-cli (code_assist/oauth2.js).
 // Client credentials are read from the locally installed @google/gemini-cli bundle at runtime
 // rather than hardcoded in source control.
-const GEMINI_OAUTH_SCOPES = [
+export const GEMINI_OAUTH_SCOPES = [
   'https://www.googleapis.com/auth/cloud-platform',
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile'
 ]
-const GEMINI_SIGN_IN_SUCCESS_URL =
+export const GEMINI_SIGN_IN_SUCCESS_URL =
   'https://developers.google.com/gemini-code-assist/auth_success_gemini'
-const GEMINI_SIGN_IN_FAILURE_URL =
+export const GEMINI_SIGN_IN_FAILURE_URL =
   'https://developers.google.com/gemini-code-assist/auth_failure_gemini'
 
-async function resolveGeminiOAuthClient(): Promise<{
+export async function resolveGeminiOAuthClient(): Promise<{
   clientId: string
   clientSecret: string
 } | null> {
@@ -129,14 +135,14 @@ function geminiAccountsPath(): string {
   return join(geminiDir(), 'google_accounts.json')
 }
 
-function nonEmptyString(value: unknown): string | null {
+export function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
 }
 
 // The key as the window may see it. Nothing else of a key is ever sent or logged.
 const maskSecret = maskKey
 
-function decodeJwtPayload(token: unknown): Record<string, unknown> | null {
+export function decodeJwtPayload(token: unknown): Record<string, unknown> | null {
   if (typeof token !== 'string') return null
   const parts = token.split('.')
   if (parts.length < 2) return null
@@ -149,7 +155,7 @@ function decodeJwtPayload(token: unknown): Record<string, unknown> | null {
   }
 }
 
-function formatPlanName(rawPlan: string | null): string | null {
+export function formatPlanName(rawPlan: string | null): string | null {
   if (!rawPlan) return null
   const lower = rawPlan.toLowerCase()
   if (lower === 'plus') return 'ChatGPT Plus'
@@ -160,7 +166,7 @@ function formatPlanName(rawPlan: string | null): string | null {
   return `ChatGPT (${rawPlan.toUpperCase()})`
 }
 
-function formatIsoDate(rawIso: string | null): string | null {
+export function formatIsoDate(rawIso: string | null): string | null {
   if (!rawIso) return null
   const match = /^(\d{4}-\d{2}-\d{2})/.exec(rawIso)
   return match ? match[1] : null
@@ -214,37 +220,48 @@ function isFile(path: string): boolean {
 }
 
 export async function resolveAgyBinary(): Promise<string | null> {
+  const env = augmentedEnv()
   if (process.platform === 'win32') {
-    const localAppData = process.env['LOCALAPPDATA'] ?? join(homedir(), 'AppData', 'Local')
+    const localAppData = env['LOCALAPPDATA'] ?? join(homedir(), 'AppData', 'Local')
     const candidate = join(localAppData, 'agy', 'bin', 'agy.exe')
     try {
-      await stat(candidate)
-      return candidate
+      if ((await stat(candidate)).isFile()) return candidate
     } catch {
-      // Fall through to PATH check
+      // Fall through to winSpawn PATH/shim resolution
     }
-  } else {
-    for (const candidate of [
-      join(homedir(), '.local', 'bin', 'agy'),
-      join(homedir(), '.agy', 'bin', 'agy'),
-      '/usr/local/bin/agy'
-    ]) {
-      try {
-        await stat(candidate)
-        return candidate
-      } catch {
-        // Continue checking
-      }
+    const resolved = await resolveWindowsExecutable('agy', env, 'win32')
+    if (!resolved) return null
+    return resolved.viaShim ? (resolved.cmdShimPath ?? 'agy') : resolved.command
+  }
+
+  for (const candidate of [
+    join(homedir(), '.local', 'bin', 'agy'),
+    join(homedir(), '.agy', 'bin', 'agy'),
+    '/usr/local/bin/agy'
+  ]) {
+    try {
+      if ((await stat(candidate)).isFile()) return candidate
+    } catch {
+      // Continue checking
     }
   }
-  const res = await runQuickCommand('agy', ['--help'], 5_000)
-  return res.ok ? 'agy' : null
+  const resolved = await resolveWindowsExecutable('agy', env, process.platform)
+  return resolved?.command ?? null
 }
 
 export async function shouldUseAgyForGemini(): Promise<{ useAgy: boolean; agyBinary: string }> {
   const stored = await loadStoredAuth()
   if (stored.geminiApiKey) {
     return { useAgy: false, agyBinary: 'gemini' }
+  }
+  try {
+    const registry = await defaultAccountRegistry()
+    const defaultGemini = await registry.resolveAccountForExecution('gemini')
+    if (defaultGemini?.connectionMethod === 'api_key' && defaultGemini.hasCredential) {
+      return { useAgy: false, agyBinary: 'gemini' }
+    }
+  } catch {
+    // Fall through to agy check
   }
   const agyBin = await resolveAgyBinary()
   if (agyBin) {
@@ -285,9 +302,17 @@ async function updateStoredAuth(change: (current: StoredAuth) => StoredAuth): Pr
   })
 }
 
-// Returns environment variables (including stored API keys and augmented PATH) for
-// cliProviders.ts when spawning codex or gemini.
-export async function providerChildEnv(provider: CliProviderId): Promise<NodeJS.ProcessEnv> {
+// Returns environment variables (including per-account isolated homes / vault keys and
+// augmented PATH) for cliProviders.ts when spawning codex or gemini.
+export async function providerChildEnv(
+  provider: CliProviderId,
+  accountId?: string | null
+): Promise<NodeJS.ProcessEnv> {
+  const registry = await defaultAccountRegistry()
+  const account = await registry.resolveAccountForExecution(provider, accountId)
+  if (account) {
+    return (await registry.buildAccountChildEnv(account, augmentedEnv())) as NodeJS.ProcessEnv
+  }
   const stored = await loadStoredAuth()
   const extra: Record<string, string | undefined> = {}
   if (provider === 'codex' && stored.codexApiKey) {
@@ -305,28 +330,23 @@ export async function providerChildEnv(provider: CliProviderId): Promise<NodeJS.
   return augmentedEnv(extra)
 }
 
-function killProcessTree(child: ChildProcess): void {
-  if (process.platform === 'win32' && child.pid) {
-    try {
-      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true })
-      return
-    } catch {
-      // Fall back to child.kill()
-    }
-  }
-  try {
-    child.kill()
-  } catch {
-    // Ignore if already exited
-  }
+export function killProcessTree(child: ChildProcess): void {
+  void terminateProcessTree(child)
 }
 
-function runQuickCommand(
+async function runQuickCommand(
   binary: string,
   args: string[],
   timeoutMs = 8_000,
-  stdinText?: string
+  stdinText?: string,
+  envOverride?: NodeJS.ProcessEnv
 ): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number | null }> {
+  const env = envOverride ?? augmentedEnv()
+  const resolved = await resolveWindowsExecutable(binary, env)
+  if (!resolved) {
+    return { ok: false, stdout: '', stderr: '', exitCode: null }
+  }
+
   return new Promise((resolve) => {
     let stdout = ''
     let stderr = ''
@@ -339,14 +359,13 @@ function runQuickCommand(
       resolve({ ok, stdout: stdout.trim(), stderr: stderr.trim(), exitCode })
     }
 
-    const child = spawn(binary, args, {
-      env: augmentedEnv(),
-      shell: process.platform === 'win32',
-      windowsHide: true
+    const child = spawnSafeProcess(resolved, args, {
+      env,
+      stdio: ['pipe', 'pipe', 'pipe']
     })
 
     const timer = setTimeout(() => {
-      killProcessTree(child)
+      void terminateProcessTree(child)
       finish(false)
     }, timeoutMs)
 
@@ -377,7 +396,7 @@ const cliStates: Record<CliProviderId, 'ok' | 'missing' | 'broken'> = {
   gemini: 'missing'
 }
 
-async function detectCliVersion(
+export async function detectCliVersion(
   binary: string
 ): Promise<{ installed: boolean; version: string | null }> {
   const res = await runQuickCommand(binary, ['--version'], 6_000)
@@ -391,7 +410,7 @@ async function detectCliVersion(
   return { installed: true, version: firstLine || null }
 }
 
-async function fileMtimeMs(path: string): Promise<number | null> {
+export async function fileMtimeMs(path: string): Promise<number | null> {
   try {
     return (await stat(path)).mtimeMs
   } catch {
@@ -523,7 +542,22 @@ async function hasGeminiOauthFile(): Promise<{
   }
 }
 
-type BareStatus = Omit<ProviderStatus, 'keyMask' | 'envVar' | 'cli'>
+type BareStatus = Omit<ProviderStatus, 'keyMask' | 'envVar' | 'cli'> & {
+  vaultKeyMask?: string | null
+}
+
+async function findVaultApiKeyHint(provider: CliProviderId): Promise<string | null> {
+  try {
+    const registry = await defaultAccountRegistry()
+    const accounts = await registry.listRecords(provider)
+    const activeApi = accounts.find(
+      (acc) => acc.connectionMethod === 'api_key' && acc.hasCredential && acc.status === 'signed_in'
+    )
+    return activeApi?.keyHint ?? null
+  } catch {
+    return null
+  }
+}
 
 async function getCodexStatus(stored: StoredAuth): Promise<BareStatus> {
   const cli = await detectCliVersion('codex')
@@ -539,6 +573,25 @@ async function getCodexStatus(stored: StoredAuth): Promise<BareStatus> {
         name: null,
         email: null,
         plan: 'OpenAI API Key (Pay-as-you-go)',
+        organization: null,
+        activeUntil: null
+      }
+    }
+  }
+  const vaultHint = await findVaultApiKeyHint('codex')
+  if (vaultHint) {
+    return {
+      provider: 'codex',
+      installed: cli.installed,
+      version: cli.version,
+      loggedIn: true,
+      method: 'api_key',
+      detail: `Saved API Key (${vaultHint})`,
+      vaultKeyMask: vaultHint,
+      account: {
+        name: null,
+        email: null,
+        plan: 'OpenAI API Key (Vault)',
         organization: null,
         activeUntil: null
       }
@@ -610,6 +663,25 @@ async function getGeminiStatus(stored: StoredAuth): Promise<BareStatus> {
       }
     }
   }
+  const vaultHint = await findVaultApiKeyHint('gemini')
+  if (vaultHint) {
+    return {
+      provider: 'gemini',
+      installed,
+      version,
+      loggedIn: true,
+      method: 'api_key',
+      detail: `Saved API Key (${vaultHint})`,
+      vaultKeyMask: vaultHint,
+      account: {
+        name: null,
+        email: null,
+        plan: 'Google AI Studio (Vault API Key)',
+        organization: null,
+        activeUntil: null
+      }
+    }
+  }
   const oauthFile = await hasGeminiOauthFile()
   if (oauthFile.ok) {
     return {
@@ -623,19 +695,23 @@ async function getGeminiStatus(stored: StoredAuth): Promise<BareStatus> {
     }
   }
   if (agyBin) {
-    return {
-      provider: 'gemini',
-      installed: true,
-      version,
-      loggedIn: true,
-      method: 'oauth',
-      detail: 'Google Account (Antigravity CLI)',
-      account: {
-        name: null,
-        email: null,
-        plan: 'Google AI Pro (Antigravity CLI)',
-        organization: null,
-        activeUntil: null
+    // Presence of agy.exe on disk means installed: true, NOT loggedIn: true without auth evidence.
+    const agyAuth = await runQuickCommand(agyBin, ['models'], 6_000)
+    if (agyAuth.ok && agyAuth.stdout.trim().length > 0) {
+      return {
+        provider: 'gemini',
+        installed: true,
+        version,
+        loggedIn: true,
+        method: 'oauth',
+        detail: 'Google Account (Antigravity CLI)',
+        account: {
+          name: null,
+          email: null,
+          plan: 'Google AI Pro (Antigravity CLI)',
+          organization: null,
+          activeUntil: null
+        }
       }
     }
   }
@@ -671,17 +747,20 @@ async function getGeminiStatus(stored: StoredAuth): Promise<BareStatus> {
 // Adds what the LOGINS cards show beyond the sign-in itself: the key as a mask (never the key),
 // the environment variable a key came from, and whether the CLI runs.
 function decorate(status: BareStatus, stored: StoredAuth): ProviderStatus {
-  const provider = status.provider
+  const { vaultKeyMask, ...rest } = status
+  const provider = rest.provider
   const saved = provider === 'codex' ? stored.codexApiKey : stored.geminiApiKey
   let keyMask: string | null = null
   let envVar: string | null = null
-  if (status.method === 'api_key' && saved) keyMask = maskKey(saved)
-  if (status.method === 'env') {
+  if (rest.method === 'api_key') {
+    keyMask = saved ? maskKey(saved) : (vaultKeyMask ?? null)
+  }
+  if (rest.method === 'env') {
     envVar = envVarsFor(provider).find((name) => nonEmptyString(process.env[name])) ?? null
     const value = envVar ? nonEmptyString(process.env[envVar]) : null
     if (value) keyMask = maskKey(value)
   }
-  return { ...status, keyMask, envVar, cli: status.installed ? 'ok' : cliStates[provider] }
+  return { ...rest, keyMask, envVar, cli: rest.installed ? 'ok' : cliStates[provider] }
 }
 
 // A made-up state (MYA_LOGINS_FIXTURE, see loginsFixtures.ts) stands in for the real status.
@@ -775,6 +854,15 @@ async function loginCodexOAuth(): Promise<ProviderActionResult> {
   delete env.OPENAI_API_KEY
   delete env.CODEX_API_KEY
 
+  const resolvedCodex = await resolveWindowsExecutable('codex', env)
+  if (!resolvedCodex) {
+    return {
+      ok: false,
+      error: 'OpenAI Codex CLI is not installed yet. Click INSTALL CLI first.',
+      status: await getProvidersStatus()
+    }
+  }
+
   const loginOutcome = await new Promise<Outcome>((resolve) => {
     let settled = false
     let openedUrl = false
@@ -790,10 +878,9 @@ async function loginCodexOAuth(): Promise<ProviderActionResult> {
       resolve(result)
     }
 
-    const child = spawn('codex', ['login'], {
+    const child = spawnSafeProcess(resolvedCodex, ['login'], {
       env,
-      shell: process.platform === 'win32',
-      windowsHide: true
+      stdio: ['ignore', 'pipe', 'pipe']
     })
 
     activeCancelFns.set('codex', () => {
@@ -1222,6 +1309,10 @@ export async function saveProviderApiKey(
     return { ok: true, status: await getProvidersStatus(true) }
   }
 
+  const registry = await defaultAccountRegistry()
+  const existingAccounts = await registry.listRecords(provider)
+  let apiAccount = existingAccounts.find((acc) => acc.connectionMethod === 'api_key') ?? null
+
   if (provider === 'codex') {
     const cli = await detectCliVersion('codex')
     if (!cli.installed) {
@@ -1232,12 +1323,28 @@ export async function saveProviderApiKey(
         status: await getProvidersStatus()
       }
     }
+    if (!apiAccount) {
+      apiAccount = await registry.createAccount({
+        provider: 'codex',
+        label: 'OpenAI API Key',
+        connectionMethod: 'api_key',
+        setAsDefault: existingAccounts.length === 0
+      })
+    }
+    const env = (await registry.buildAccountChildEnv(
+      apiAccount,
+      augmentedEnv(),
+      trimmed
+    )) as NodeJS.ProcessEnv
     const taken = await runQuickCommand(
       'codex',
-      ['login', '--with-api-key'],
+      ['-c', 'cli_auth_credentials_store=file', 'login', '--with-api-key'],
       10_000,
-      `${trimmed}\n`
+      `${trimmed}\n`,
+      env
     )
+    // Remove codex's plain auth.json copy so only the encrypted vault stores the secret.
+    await unlink(join(registry.resolveAccountDir(apiAccount), 'auth.json')).catch(() => {})
     if (!taken.ok) {
       return {
         ok: false,
@@ -1246,9 +1353,20 @@ export async function saveProviderApiKey(
         status: await getProvidersStatus(true)
       }
     }
-    await updateStoredAuth((cur) => ({ ...cur, codexApiKey: trimmed }))
+    await registry.setApiKeySecret(apiAccount.id, trimmed)
+    // Never write plaintext API keys back to provider-auth.json.
+    await updateStoredAuth((cur) => ({ ...cur, codexApiKey: null }))
   } else {
-    await updateStoredAuth((cur) => ({ ...cur, geminiApiKey: trimmed }))
+    if (!apiAccount) {
+      apiAccount = await registry.createAccount({
+        provider: 'gemini',
+        label: 'Gemini API Key',
+        connectionMethod: 'api_key',
+        setAsDefault: existingAccounts.length === 0
+      })
+    }
+    await registry.setApiKeySecret(apiAccount.id, trimmed)
+    await updateStoredAuth((cur) => ({ ...cur, geminiApiKey: null }))
     await setGeminiAuthType('gemini-api-key')
   }
 
@@ -1292,6 +1410,26 @@ export async function logoutProvider(provider: CliProviderId): Promise<ProviderA
     await unlink(geminiOauthCredsPath()).catch(() => {})
     await unlink(geminiAccountsPath()).catch(() => {})
   }
+  // Also clear any vault-stored legacy API key accounts for this provider when signing out via LOGINS.
+  try {
+    const registry = await defaultAccountRegistry()
+    const accounts = await registry.listRecords(provider)
+    for (const acc of accounts) {
+      if (acc.connectionMethod === 'api_key' && acc.hasCredential) {
+        await registry.deleteApiKeySecret(acc.id).catch(() => {})
+        await registry
+          .updateAccount(acc.id, {
+            status: 'not_signed_in',
+            hasCredential: false,
+            keyHint: undefined,
+            credentialRef: undefined
+          })
+          .catch(() => {})
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
   return { ok: true, status: await getProvidersStatus(true) }
 }
 
@@ -1320,6 +1458,19 @@ export async function installProviderCli(
     return { ok: false, error: 'An install is already going.', status: await getProvidersStatus() }
   }
   const pkg = packageFor(provider)
+  const installEnv = augmentedEnv()
+  const resolvedNpm = await resolveWindowsExecutable('npm', installEnv)
+  if (!resolvedNpm) {
+    const status = await getProvidersStatus(true)
+    return {
+      ok: false,
+      error: installFailedMessage(null),
+      code: 'install_failed',
+      exitCode: null,
+      log: 'npm executable was not found on PATH.',
+      status
+    }
+  }
   const outcome = await new Promise<{
     exitCode: number | null
     cancelled: boolean
@@ -1329,10 +1480,9 @@ export async function installProviderCli(
     const log: string[] = []
     let cancelled = false
     let timedOut = false
-    const child = spawn('npm', ['install', '-g', pkg], {
-      env: augmentedEnv(),
-      shell: process.platform === 'win32',
-      windowsHide: true
+    const child = spawnSafeProcess(resolvedNpm, ['install', '-g', pkg], {
+      env: installEnv,
+      stdio: ['ignore', 'pipe', 'pipe']
     })
     const hear = (chunk: Buffer): void => {
       for (const line of chunk.toString('utf8').split(/\r?\n/)) {

@@ -4,13 +4,17 @@ import type { Options, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import {
   EFFORT_LEVELS,
   modelLists,
+  parseAgyModelsOutput,
   type EffortLevel,
   type ModelLists,
   type ModelOption
 } from '../shared/models'
 import { isObject, readJsonFile } from './jsonFile'
+import { defaultAccountRegistry } from './accountRegistry'
+import { augmentedEnv, killProcessTree, resolveAgyBinary } from './providerAuth'
 import { createInputQueue } from './runInput'
 import { childEnv, claudeExecutable, loadSdk } from './sdk'
+import { resolveWindowsExecutable, spawnSafeProcess } from './winSpawn'
 
 // The models the logged-in account can use, from the SDK's supportedModels(). It
 // belongs to a query, so a query is opened with no message in it: Claude Code
@@ -26,8 +30,26 @@ export type ModelsLoad = { ok: true; lists: ModelLists } | { ok: false; message:
 
 const cache = new Map<string, Promise<ModelsLoad>>()
 
-async function loadCodexCachedModels(): Promise<ModelOption[]> {
-  const raw = await readJsonFile(join(homedir(), '.codex', 'models_cache.json'))
+export function clearModelsCache(): void {
+  cache.clear()
+}
+
+async function loadCodexCachedModels(accountId?: string | null): Promise<ModelOption[]> {
+  let cachePath = join(homedir(), '.codex', 'models_cache.json')
+  try {
+    const registry = await defaultAccountRegistry()
+    const acc = await registry.resolveAccountForExecution('codex', accountId)
+    if (acc) {
+      const isolatedPath = join(registry.resolveAccountDir(acc), 'models_cache.json')
+      const isolatedRaw = await readJsonFile(isolatedPath)
+      if (isObject(isolatedRaw) && Array.isArray(isolatedRaw.models)) {
+        cachePath = isolatedPath
+      }
+    }
+  } catch {
+    // Fall back to default ~/.codex/models_cache.json
+  }
+  const raw = await readJsonFile(cachePath)
   if (!isObject(raw) || !Array.isArray(raw.models)) return []
   const result: ModelOption[] = []
   for (const item of raw.models) {
@@ -60,22 +82,95 @@ async function loadCodexCachedModels(): Promise<ModelOption[]> {
   return result
 }
 
-function mergeCodexModels(base: ModelLists, cached: ModelOption[]): ModelLists {
-  if (cached.length === 0) return base
-  const existingValues = new Set(base.models.map((m) => m.value))
-  const additions = cached.filter((m) => !existingValues.has(m.value))
-  return {
-    ...base,
-    models: [...base.models, ...additions]
+async function loadAgyModels(): Promise<ModelOption[]> {
+  try {
+    const agyBin = await resolveAgyBinary()
+    if (!agyBin) return []
+    const env = augmentedEnv()
+    const resolved = await resolveWindowsExecutable(agyBin, env)
+    if (!resolved) return []
+    const stdout = await new Promise<string>((resolve) => {
+      let out = ''
+      let settled = false
+      const finish = (text: string): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(text)
+      }
+      const child = spawnSafeProcess(resolved, ['models'], {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+      const timer = setTimeout(() => {
+        killProcessTree(child)
+        finish(out)
+      }, 8_000)
+      child.stdout?.on('data', (chunk: Buffer) => {
+        out += chunk.toString('utf8')
+      })
+      child.on('error', () => finish(''))
+      child.on('close', () => finish(out))
+    })
+    return parseAgyModelsOutput(stdout)
+  } catch {
+    return []
   }
 }
 
-async function fetchModels(cwd: string): Promise<ModelsLoad> {
-  const codexCached = await loadCodexCachedModels()
+function mergeDynamicModels(
+  base: ModelLists,
+  codexCached: ModelOption[],
+  agyDynamic: ModelOption[]
+): ModelLists {
+  if (codexCached.length === 0 && agyDynamic.length === 0) return base
+
+  // Put dynamically discovered agy models ahead of static Gemini fallbacks (deduped by value),
+  // and append any dynamically cached Codex models not already listed.
+  const seen = new Set<string>()
+  const merged: ModelOption[] = []
+  const pushUnique = (items: readonly ModelOption[]): void => {
+    for (const item of items) {
+      if (seen.has(item.value)) continue
+      seen.add(item.value)
+      merged.push(item)
+    }
+  }
+
+  const nonGeminiBase = base.models.filter((m) => !m.value.startsWith('gemini:'))
+  const geminiBase = base.models.filter((m) => m.value.startsWith('gemini:'))
+  pushUnique(nonGeminiBase)
+  pushUnique(codexCached)
+  pushUnique(agyDynamic)
+  pushUnique(geminiBase)
+
+  return {
+    ...base,
+    models: merged
+  }
+}
+
+async function fetchModels(cwd: string, accountId?: string | null): Promise<ModelsLoad> {
+  const registry = await defaultAccountRegistry().catch(() => null)
+  const picked = accountId && registry ? await registry.getAccount(accountId) : null
+  const codexAccountId = picked?.provider === 'codex' ? picked.id : null
+  const claudeAccountId = picked?.provider === 'claude' ? picked.id : null
+
+  const [codexCached, agyDynamic] = await Promise.all([
+    loadCodexCachedModels(codexAccountId),
+    loadAgyModels()
+  ])
   const input = createInputQueue<SDKUserMessage>()
   const abortController = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
+    const claudeAccount = registry
+      ? await registry.resolveAccountForExecution('claude', claudeAccountId)
+      : null
+    const env =
+      claudeAccount && registry
+        ? await registry.buildAccountChildEnv(claudeAccount, childEnv())
+        : childEnv()
     const sdk = await loadSdk()
     const options: Options = {
       cwd,
@@ -86,7 +181,7 @@ async function fetchModels(cwd: string): Promise<ModelsLoad> {
       settingSources: ['user', 'project', 'local'],
       persistSession: false,
       abortController,
-      env: childEnv(),
+      env,
       ...claudeExecutable()
     }
     const query = sdk.query({ prompt: input.iterable, options })
@@ -98,7 +193,7 @@ async function fetchModels(cwd: string): Promise<ModelsLoad> {
         )
       })
       const infos = await Promise.race([query.supportedModels(), timeout])
-      return { ok: true, lists: mergeCodexModels(modelLists(infos), codexCached) }
+      return { ok: true, lists: mergeDynamicModels(modelLists(infos), codexCached, agyDynamic) }
     } finally {
       input.close()
       abortController.abort()
@@ -109,19 +204,20 @@ async function fetchModels(cwd: string): Promise<ModelsLoad> {
       '[models] Could not load the Claude model list, falling back to Codex/Gemini models:',
       err instanceof Error ? err.message : err
     )
-    return { ok: true, lists: mergeCodexModels(modelLists([]), codexCached) }
+    return { ok: true, lists: mergeDynamicModels(modelLists([]), codexCached, agyDynamic) }
   } finally {
     clearTimeout(timer)
   }
 }
 
-export function getModels(cwd: string): Promise<ModelsLoad> {
-  let load = cache.get(cwd)
+export function getModels(cwd: string, accountId?: string | null): Promise<ModelsLoad> {
+  const key = `${accountId ?? 'default'}:${cwd}`
+  let load = cache.get(key)
   if (!load) {
-    load = fetchModels(cwd)
-    cache.set(cwd, load)
+    load = fetchModels(cwd, accountId)
+    cache.set(key, load)
     void load.then((result) => {
-      if (!result.ok && cache.get(cwd) === load) cache.delete(cwd)
+      if (!result.ok && cache.get(key) === load) cache.delete(key)
     })
   }
   return load

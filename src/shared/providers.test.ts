@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import type { ModelLists } from './models.ts'
+import { parseAgyModelsOutput, type ModelLists } from './models.ts'
 import {
   PROVIDERS,
   agentModelGroups,
@@ -344,4 +344,22 @@ test('the pinned note names the provider, and is null for an agent that follows 
   assert.equal(pinnedNote('opus'), 'Pinned to Claude. It can only be called in Claude chats.')
   assert.equal(pinnedNote(null), null)
   assert.equal(pinnedNote('inherit'), null)
+})
+
+test('parseAgyModelsOutput parses agy models tab output including Neon and Carbon', () => {
+  const parsed = parseAgyModelsOutput(
+    [
+      'Fetching available models...',
+      'gemini-4-neon-high\tGemini 4 Neon (High)',
+      'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)',
+      'gemini-pro-orchestrator-neon\tOrchestrator (Neon)'
+    ].join('\n')
+  )
+  assert.equal(parsed.length, 3)
+  assert.equal(parsed[0]?.value, 'gemini:gemini-4-neon-high')
+  assert.equal(parsed[0]?.name, 'Gemini 4 Neon (High)')
+  assert.deepEqual(parsed[0]?.effortLevels, [])
+  assert.equal(parsed[1]?.value, 'gemini:gemini-4-carbon-medium')
+  assert.equal(parsed[2]?.value, 'gemini:gemini-pro-orchestrator-neon')
+  assert.deepEqual(parsed[2]?.effortLevels, ['low', 'medium', 'high'])
 })

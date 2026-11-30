@@ -1,0 +1,104 @@
+.acct-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 2px solid var(--line);
+}
+
+.acct-row__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.acct-row__identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.acct-row__dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+
+.acct-row__dot--signed_in {
+  background: var(--running);
+}
+
+.acct-row__dot--expired {
+  background: var(--waiting);
+}
+
+.acct-row__dot--error {
+  background: var(--error);
+}
+
+.acct-row__label {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.acct-row__badge {
+  font-family: var(--font-pixel);
+  font-size: 9px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.acct-row__badge--default {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.acct-row__badge--api {
+  border-color: var(--waiting);
+  color: var(--waiting);
+}
+
+.acct-row__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.acct-row__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.acct-row__form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.acct-row__input {
+  min-width: 210px;
+  padding: 5px 8px;
+  background: var(--panel);
+  border: 2px solid var(--line);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.acct-row__error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--error);
+}

@@ -2,6 +2,7 @@ import { app, BrowserWindow, shell } from 'electron'
 import type { Query } from '@anthropic-ai/claude-agent-sdk'
 import { IpcChannel } from '../shared/ipc'
 import { USAGE_URL, classifyAccount, type AccountData, type AccountState } from '../shared/account'
+import { defaultAccountRegistry } from './accountRegistry'
 import { FIXTURE_NAMES, fixtureData } from './accountFixtures'
 import { withIdleQuery } from './idleQuery'
 import { getUsage, noteSignedInAs, recordRateLimit } from './usage'
@@ -55,37 +56,89 @@ export function startAccount(): void {
 let reading: Promise<AccountData> | null = null
 
 // Reads the account again, through a query with no message in it. One read at a time:
-// a second ask joins the first.
-export function checkAccount(): Promise<AccountData> {
+// a second ask joins the first when no specific accountId is passed.
+export function checkAccount(accountId?: string | null): Promise<AccountData> {
   if (fixture) return Promise.resolve(fixture)
+  if (accountId) return readAccount(accountId)
   reading ??= readAccount().finally(() => {
     reading = null
   })
   return reading
 }
 
-async function readAccount(): Promise<AccountData> {
+async function readAccount(accountId?: string | null): Promise<AccountData> {
   try {
+    const registry = await defaultAccountRegistry()
+    const target = await registry.resolveAccountForExecution('claude', accountId)
+    const env = target ? await registry.buildAccountChildEnv(target) : undefined
     const raw = await withIdleQuery(
       app.getPath('home'),
       (query) => query.accountInfo(),
       READ_TIMEOUT_MS,
-      'Claude Code took too long to answer.'
+      'Claude Code took too long to answer.',
+      env
     )
-    setAccount(classifyAccount(raw))
+    const classified = classifyAccount(raw)
+    if (!accountId) setAccount(classified)
+    if (target) {
+      const rawObj = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
+      const org =
+        typeof rawObj['organization'] === 'string' && rawObj['organization'].trim()
+          ? rawObj['organization'].trim()
+          : undefined
+      const isAuthenticated = classified.kind === 'signed_in' || classified.kind === 'api_key'
+      await registry
+        .updateAccount(target.id, {
+          status: isAuthenticated ? 'signed_in' : 'not_signed_in',
+          hasCredential: isAuthenticated,
+          ...(classified.kind === 'signed_in' && classified.email ? { email: classified.email } : {}),
+          ...(org ? { org } : {}),
+          ...(classified.kind === 'signed_in' && classified.plan
+            ? { subscriptionType: classified.plan }
+            : {})
+        })
+        .catch(() => {})
+    }
   } catch (err) {
     console.error('[account] Could not read the account:', err instanceof Error ? err.message : err)
-    setAccount({ kind: 'unreadable' })
+    if (!accountId) setAccount({ kind: 'unreadable' })
   }
   return accountData()
 }
 
 // A run's own query can answer too, with no second Claude Code process. A failure here
 // is not shown: the account stays as it was.
-export function readAccountFromRun(query: Query): void {
+export function readAccountFromRun(query: Query, accountId?: string | null): void {
   if (fixture) return
   query.accountInfo().then(
-    (raw) => setAccount(classifyAccount(raw)),
+    (raw) => {
+      const classified = classifyAccount(raw)
+      if (!accountId) setAccount(classified)
+      if (accountId) {
+        const rawObj =
+          typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
+        const org =
+          typeof rawObj['organization'] === 'string' && rawObj['organization'].trim()
+            ? rawObj['organization'].trim()
+            : undefined
+        const isAuthenticated = classified.kind === 'signed_in' || classified.kind === 'api_key'
+        void defaultAccountRegistry()
+          .then((registry) =>
+            registry.updateAccount(accountId, {
+              status: isAuthenticated ? 'signed_in' : 'not_signed_in',
+              hasCredential: isAuthenticated,
+              ...(classified.kind === 'signed_in' && classified.email
+                ? { email: classified.email }
+                : {}),
+              ...(org ? { org } : {}),
+              ...(classified.kind === 'signed_in' && classified.plan
+                ? { subscriptionType: classified.plan }
+                : {})
+            })
+          )
+          .catch(() => {})
+      }
+    },
     (err: unknown) => {
       console.warn(
         '[account] A run could not read the account:',
@@ -96,9 +149,9 @@ export function readAccountFromRun(query: Query): void {
 }
 
 // A `rate_limit_event` from a run's stream.
-export function noteRateLimit(info: unknown): void {
+export function noteRateLimit(info: unknown, accountId?: string | null): void {
   if (fixture) return
-  if (recordRateLimit(info)) broadcast()
+  if (recordRateLimit(info, Date.now(), accountId)) broadcast()
 }
 
 export function openUsagePage(): Promise<{ ok: boolean }> {

@@ -14,6 +14,7 @@ export type Crumb = {
 
 const SCREEN_NAMES: Record<Screen, string> = {
   chat: 'CHAT',
+  orchestrate: 'ORCHESTRATE',
   inbox: 'INBOX',
   agents: 'AGENTS',
   mascots: 'MASCOTS',
@@ -43,6 +44,9 @@ export function titleBarCrumb(
         ...(provider ? { provider } : {})
       }
     }
+  }
+  if (screen === 'orchestrate' && project) {
+    return { screen: name, item: { main: project.name, rest: null } }
   }
   if (screen === 'inbox' && openTask) {
     return { screen: name, item: { main: openTask.agent.name, rest: null } }

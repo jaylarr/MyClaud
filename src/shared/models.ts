@@ -69,13 +69,40 @@ export function stripProvider(model: string): string {
   return idx >= 0 ? model.slice(idx + 1) : model
 }
 
+// Parses tab-separated `<slug>\t<displayName>` lines from `agy models`.
+export function parseAgyModelsOutput(stdout: string): ModelOption[] {
+  const out: ModelOption[] = []
+  const seen = new Set<string>()
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || !line.includes('\t')) continue
+    const [rawSlug, rawName] = line.split('\t')
+    const slug = rawSlug?.trim() ?? ''
+    const name = rawName?.trim() ?? ''
+    if (!slug || !name || /\s/.test(slug)) continue
+    const value = `gemini:${slug}`
+    if (seen.has(value)) continue
+    seen.add(value)
+    // Tier-suffixed agy slugs (e.g. gemini-4-neon-high) already carry their reasoning level.
+    const tierEmbedded = /-(?:low|medium|high|xhigh|max)$/i.test(slug)
+    out.push({
+      value,
+      resolvedModel: slug,
+      name,
+      description: 'Available via Antigravity CLI (agy).',
+      effortLevels: tierEmbedded ? [] : ['low', 'medium', 'high']
+    })
+  }
+  return out
+}
+
 export const EXTRA_MODELS: readonly ModelOption[] = [
   {
     value: 'codex:gpt-5.3-codex',
     resolvedModel: 'gpt-5.3-codex',
     name: 'Codex (Default)',
     description: 'OpenAI Codex agent for autonomous coding and terminal tasks.',
-    effortLevels: ['low', 'medium', 'high']
+    effortLevels: ['low', 'medium', 'high', 'xhigh']
   },
   {
     value: 'codex:o4-mini',

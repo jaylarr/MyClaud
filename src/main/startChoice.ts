@@ -1,6 +1,7 @@
 import { AUTO_CHOICE, type ModelChoice, type ProviderId } from '../shared/models'
 import { resolveProviderChoice } from '../shared/providers'
 import { accountData, checkAccount } from './account'
+import { defaultAccountRegistry } from './accountRegistry'
 import { allChats, type ChatStart } from './chats'
 import { getModels } from './models'
 import { getProvidersStatus } from './providerAuth'
@@ -11,14 +12,21 @@ import { getProviderDefault } from './settings'
 // changes; this is only for the chat that is made without the dialog.
 
 // Whether each provider could start a chat now. Claude needs the Claude Code login; Codex and
-// Gemini need their CLI signed in.
+// Gemini need their CLI signed in or an authenticated account in the registry.
 export async function signedIn(): Promise<Record<ProviderId, boolean>> {
+  const registry = await defaultAccountRegistry().catch(() => null)
+  const accounts = registry ? await registry.listRecords() : []
+  const hasSignedIn = (p: ProviderId): boolean =>
+    accounts.some((acc) => acc.provider === p && acc.status === 'signed_in')
+
   const claude = accountData().account.kind === 'loading' ? await checkAccount() : accountData()
   const providers = await getProvidersStatus()
   return {
-    claude: claude.account.kind === 'signed_in',
-    codex: providers.codex.installed && providers.codex.loggedIn,
-    gemini: providers.gemini.installed && providers.gemini.loggedIn
+    claude: claude.account.kind === 'signed_in' || hasSignedIn('claude'),
+    codex:
+      (providers.codex.installed && providers.codex.loggedIn) || hasSignedIn('codex'),
+    gemini:
+      (providers.gemini.installed && providers.gemini.loggedIn) || hasSignedIn('gemini')
   }
 }
 
@@ -50,5 +58,11 @@ export async function startChoice(provider: ProviderId, cwd: string): Promise<Mo
 
 export async function firstChatStart(projectPath: string): Promise<ChatStart> {
   const provider = await firstSignedInProvider()
-  return { provider, choice: await startChoice(provider, projectPath) }
+  const registry = await defaultAccountRegistry().catch(() => null)
+  const defaultAccount = registry ? await registry.getDefaultAccount(provider) : null
+  return {
+    provider,
+    accountId: defaultAccount?.id ?? null,
+    choice: await startChoice(provider, projectPath)
+  }
 }

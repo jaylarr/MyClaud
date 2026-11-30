@@ -10,6 +10,7 @@ import type { ThemeChoice } from '../shared/themes'
 import {
   addChat,
   findChat,
+  isLocked,
   legacyProvider,
   legacyToRecord,
   listOrder,
@@ -260,10 +261,11 @@ export function allChats(projectPath: string): Promise<ChatRecord[]> {
 // message, or the first pick in the model picker, in a project with no chat makes that chat. The
 // provider is the first one that is signed in, and the choice is that provider's saved start. Set
 // once at startup (startChoice.ts), so this file needs neither the accounts nor the model lists.
-export type ChatStart = { provider: ProviderId; choice: ModelChoice }
+export type ChatStart = { provider: ProviderId; accountId?: string | null; choice: ModelChoice }
 
 let firstChatStart: (projectPath: string) => Promise<ChatStart> = async () => ({
   provider: 'claude',
+  accountId: null,
   choice: { model: 'auto', effort: 'auto' }
 })
 
@@ -282,6 +284,7 @@ export async function ensureOpenChat(projectPath: string): Promise<ChatRecord> {
     const record = newChatRecord({
       id: randomUUID(),
       provider: start.provider,
+      accountId: start.accountId ?? null,
       now: Date.now(),
       model: start.choice.model,
       effort: start.choice.effort
@@ -290,24 +293,30 @@ export async function ensureOpenChat(projectPath: string): Promise<ChatRecord> {
   })
 }
 
-// NEW CHAT: an empty chat of `provider`, starting on `choice`, opened. The open chat moves to
-// HISTORY, unless it is still empty: an empty chat of the same provider is already what is asked
-// for and is kept (`created` is false), and an empty chat of another provider has nothing in it to
-// keep, so it is replaced.
+// NEW CHAT: an empty chat of `provider` (and optional `accountId`), starting on `choice`, opened.
 export async function createChat(
   projectPath: string,
   provider: ProviderId,
-  choice: ModelChoice
+  choice: ModelChoice,
+  accountId: string | null = null
 ): Promise<{ chat: ChatRecord; created: boolean }> {
   const open = await getOpenChat(projectPath)
   const emptyOpen = open && open.messageCount === 0 && open.providerSessionId === null
   if (open && emptyOpen && open.provider === provider) {
-    return { chat: open, created: false }
+    if ((open.accountId ?? null) === accountId) {
+      return { chat: open, created: false }
+    }
+    const updated = await mutate(projectPath, (index) => ({
+      index: patchChat(index, open.id, { accountId }),
+      result: { ...open, accountId }
+    }))
+    return { chat: updated, created: false }
   }
   return mutate(projectPath, (index) => {
     const record = newChatRecord({
       id: randomUUID(),
       provider,
+      accountId,
       now: Date.now(),
       model: choice.model,
       effort: choice.effort
@@ -439,6 +448,18 @@ export async function setChatChoice(projectPath: string, choice: ModelChoice): P
       index: patchChat(index, chat.id, { model: choice.model, effort: choice.effort }),
       result: undefined
     }
+  })
+}
+
+export async function setChatAccountId(
+  projectPath: string,
+  accountId: string | null
+): Promise<boolean> {
+  return mutate(projectPath, (index) => {
+    const chat = openChatOf(index)
+    if (!chat || isLocked(chat)) return { index, result: false }
+    if ((chat.accountId ?? null) === accountId) return { index, result: true }
+    return { index: patchChat(index, chat.id, { accountId }), result: true }
   })
 }
 

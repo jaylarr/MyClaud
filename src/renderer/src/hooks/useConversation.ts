@@ -130,6 +130,7 @@ type Action =
   | { type: 'refused'; messageId: string; error: AgentError }
   | { type: 'answering'; permissionId: string; answering: boolean }
   | { type: 'loaded'; key: string; history: ChatHistory }
+  | { type: 'reattached' }
   | { type: 'clear' }
 
 const initialState: State = {
@@ -469,6 +470,8 @@ function reducer(state: State, action: Action): State {
       for (const item of action.history.items) next = append(next, fromHistory(item))
       return next
     }
+    case 'reattached':
+      return state.status === 'running' ? state : { ...state, status: 'running' }
     case 'clear':
       return initialState
     case 'event':
@@ -648,38 +651,56 @@ export function useConversation(): Conversation {
     []
   )
 
-  const loadHistory = useCallback((key: string, chatId: string | null): void => {
-    if (historyRequested.current === key) return
-    historyRequested.current = key
-    window.mya.chat
-      .history()
-      .then((history) => {
-        // Another chat was opened while this one was on its way.
-        if (historyRequested.current !== key) return
-        // The history is of the chat that is open in main. If that is not the one asked for, the
-        // answer is not for this key.
-        if (history.chatId !== chatId) return
-        dispatch({ type: 'loaded', key, history })
-      })
-      .catch((err: unknown) => {
-        console.error('Could not load the conversation:', err)
-        if (historyRequested.current !== key) return
-        dispatch({
-          type: 'loaded',
-          key,
-          history: {
-            chatId,
-            items: [],
-            truncated: false,
-            unavailable: true,
-            notShown: false,
-            resume: null,
-            updatedAt: 0,
-            messageCount: 0
-          }
+  const loadHistory = useCallback(
+    (key: string, chatId: string | null): void => {
+      if (historyRequested.current === key) return
+      historyRequested.current = key
+      window.mya.chat
+        .history()
+        .then((history) => {
+          // Another chat was opened while this one was on its way.
+          if (historyRequested.current !== key) return
+          // The history is of the chat that is open in main. If that is not the one asked for, the
+          // answer is not for this key.
+          if (history.chatId !== chatId) return
+          dispatch({ type: 'loaded', key, history })
+          // If the window reloaded mid-run, reattach to the active run for this chat.
+          return window.mya.agent
+            .getActiveState(chatId)
+            .then((active) => {
+              if (historyRequested.current !== key) return
+              if (
+                active.running &&
+                active.requestId &&
+                (!chatId || active.chatId === chatId)
+              ) {
+                adoptRun(active.requestId)
+                dispatch({ type: 'reattached' })
+              }
+            })
+            .catch(() => {})
         })
-      })
-  }, [])
+        .catch((err: unknown) => {
+          console.error('Could not load the conversation:', err)
+          if (historyRequested.current !== key) return
+          dispatch({
+            type: 'loaded',
+            key,
+            history: {
+              chatId,
+              items: [],
+              truncated: false,
+              unavailable: true,
+              notShown: false,
+              resume: null,
+              updatedAt: 0,
+              messageCount: 0
+            }
+          })
+        })
+    },
+    [adoptRun]
+  )
 
   const clear = useCallback((): void => {
     if (liveRun.current !== null || sendsOut.current > 0) return

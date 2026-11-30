@@ -8,6 +8,7 @@ import { titleBarCrumb } from './components/titleBarCrumb'
 import AccountScreen from './screens/AccountScreen'
 import ConversationScreen from './screens/ConversationScreen'
 import InboxScreen from './screens/InboxScreen'
+import OrchestrateScreen from './screens/OrchestrateScreen'
 import AgentsScreen from './screens/AgentsScreen'
 import MascotsScreen from './screens/MascotsScreen'
 import type { MascotsTab } from './screens/mascotsTabIds'
@@ -15,6 +16,7 @@ import AchievementsScreen from './screens/AchievementsScreen'
 import LoginsScreen from './screens/LoginsScreen'
 import { DEFAULT_CHAT_TITLE } from '../../shared/chats'
 import type { ProviderId } from '../../shared/models'
+import type { OrchestrationRunState } from '../../shared/orchestration'
 import NewChatDialog from './components/NewChatDialog'
 import { useProgression } from './hooks/useProgression'
 import { useBossFight } from './hooks/useBossFight'
@@ -155,11 +157,11 @@ function App(): React.JSX.Element {
   // START <PROVIDER> CHAT: the chat is made on that provider and opens. An empty chat of the same
   // provider that is already open is kept: it only comes to the front. Returns why it did not work.
   const startChat = useCallback(
-    (provider: ProviderId): Promise<string | null> =>
+    (provider: ProviderId, accountId?: string | null): Promise<string | null> =>
       new Promise((resolve) => {
         confirmLeave(() => {
           void (async () => {
-            const made = await chatsRef.current.create(provider)
+            const made = await chatsRef.current.create(provider, accountId)
             if (!made.ok) {
               resolve(chatsRef.current.error ?? 'The chat could not be made.')
               return
@@ -245,6 +247,43 @@ function App(): React.JSX.Element {
     (item) => item.kind === 'tool' && item.permission !== null && item.taskId === null
   )
 
+  const [orchRuns, setOrchRuns] = useState<OrchestrationRunState[]>([])
+  useEffect(() => {
+    let active = true
+    void window.mya.orchestration
+      .list()
+      .then((list) => {
+        if (active) setOrchRuns(list)
+      })
+      .catch(() => {})
+    const off = window.mya.orchestration.onEvent((next) => {
+      setOrchRuns((cur) => {
+        const idx = cur.findIndex((r) => r.id === next.id)
+        if (idx === -1) return [next, ...cur]
+        const copy = [...cur]
+        copy[idx] = next
+        return copy
+      })
+    })
+    return () => {
+      active = false
+      off()
+    }
+  }, [])
+
+  const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const projectOrchRuns = project
+    ? orchRuns.filter((r) => normPath(r.cwd) === normPath(project.path))
+    : []
+  const orchWaitingCount = projectOrchRuns.filter(
+    (r) => r.status === 'awaiting_approval'
+  ).length
+  const orchRunningDot =
+    screen !== 'orchestrate' &&
+    projectOrchRuns.some(
+      (r) => r.status === 'planning' || r.status === 'running' || r.status === 'verifying'
+    )
+
   return (
     <AppShell
       titleBar={
@@ -270,9 +309,11 @@ function App(): React.JSX.Element {
           onNewChat={newChat}
           onOpenChat={openChat}
           chatCount={mainWaiting ? 1 : 0}
+          orchCount={orchWaitingCount}
           inboxCount={tasks.waitingCount}
           achievementsDot={progression.unseen}
           chatDot={boss.current?.status === 'active' && screen !== 'chat'}
+          orchDot={orchRunningDot}
           account={account.data}
           accountNow={account.now}
         />
@@ -298,10 +339,19 @@ function App(): React.JSX.Element {
             party={party}
             scrollTarget={scrollTarget}
             onNewChat={newChat}
+            onOpenOrchestrate={() => handleNavigate('orchestrate')}
           />
         ) : (
           <NoProject title="CHAT" onOpenProject={() => void handleOpenProject()} />
         ))}
+      {screen === 'orchestrate' && (
+        <OrchestrateScreen
+          project={project}
+          projectLoaded={loaded}
+          onOpenProject={() => void handleOpenProject()}
+          onOpenLogins={() => handleNavigate('logins')}
+        />
+      )}
       {screen === 'inbox' && (
         <InboxScreen
           project={project}
@@ -332,7 +382,9 @@ function App(): React.JSX.Element {
         />
       )}
       {screen === 'achievements' && <AchievementsScreen progression={progression} />}
-      {screen === 'logins' && <LoginsScreen claude={account.data.account} />}
+      {screen === 'logins' && (
+        <LoginsScreen claude={account.data.account} onCheckClaude={account.check} />
+      )}
       {screen === 'account' && (
         <AccountScreen
           store={account}

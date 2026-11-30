@@ -32,17 +32,21 @@ type SidebarProps = {
   // Badges, hidden at zero: 1 while the main conversation itself waits for me, and the number of
   // tasks waiting for me.
   chatCount: number
+  orchCount: number
   inboxCount: number
   // An unlock not yet seen: ACHIEVEMENTS shows a red dot.
   achievementsDot: boolean
   // A boss fight is active and CHAT is not open: CHAT shows a small red dot.
   chatDot: boolean
+  // An orchestration is actively running and ORCHESTRATE is not open.
+  orchDot: boolean
   account: AccountData
   accountNow: number
 }
 
 const NAV_ITEMS: { screen: Screen; label: string; icon: PixelIconName; tone?: 'waiting' }[] = [
   { screen: 'chat', label: 'CHAT', icon: 'chat' },
+  { screen: 'orchestrate', label: 'ORCHESTRATE', icon: 'orchestrate' },
   { screen: 'inbox', label: 'INBOX', icon: 'inbox' },
   { screen: 'agents', label: 'AGENTS', icon: 'agents' },
   { screen: 'mascots', label: 'MASCOTS', icon: 'mascots' },
@@ -64,9 +68,11 @@ function Sidebar({
   onNewChat,
   onOpenChat,
   chatCount,
+  orchCount,
   inboxCount,
   achievementsDot,
   chatDot,
+  orchDot,
   account,
   accountNow
 }: SidebarProps): React.JSX.Element {
@@ -163,18 +169,45 @@ function Sidebar({
       railName={
         item.screen === 'inbox' && inboxCount > 0
           ? `Inbox, ${inboxCount} waiting`
-          : item.screen === 'chat' && chatCount > 0
-            ? 'Chat, waiting for you'
-            : item.label.charAt(0) + item.label.slice(1).toLowerCase()
+          : item.screen === 'orchestrate' && orchCount > 0
+            ? `Orchestrate, ${orchCount} awaiting approval`
+            : item.screen === 'chat' && chatCount > 0
+              ? 'Chat, waiting for you'
+              : item.label.charAt(0) + item.label.slice(1).toLowerCase()
       }
       active={screen === item.screen}
       onClick={() => onNavigate(item.screen)}
-      count={item.screen === 'inbox' ? inboxCount : item.screen === 'chat' ? chatCount : undefined}
-      dot={
-        (item.screen === 'achievements' && achievementsDot) || (item.screen === 'chat' && chatDot)
+      count={
+        item.screen === 'inbox'
+          ? inboxCount
+          : item.screen === 'orchestrate'
+            ? orchCount
+            : item.screen === 'chat'
+              ? chatCount
+              : undefined
       }
-      dotSize={item.screen === 'chat' ? 'small' : 'normal'}
-      dotLabel={item.screen === 'chat' ? 'A boss fight is going' : 'New achievement'}
+      countLabel={
+        item.screen === 'inbox'
+          ? `${inboxCount} unread`
+          : item.screen === 'orchestrate'
+            ? `${orchCount} awaiting approval`
+            : item.screen === 'chat'
+              ? `${chatCount} waiting for approval`
+              : undefined
+      }
+      dot={
+        (item.screen === 'achievements' && achievementsDot) ||
+        (item.screen === 'chat' && chatDot) ||
+        (item.screen === 'orchestrate' && orchDot)
+      }
+      dotSize={item.screen === 'chat' || item.screen === 'orchestrate' ? 'small' : 'normal'}
+      dotLabel={
+        item.screen === 'chat'
+          ? 'A boss fight is going'
+          : item.screen === 'orchestrate'
+            ? 'An orchestration is running'
+            : 'New achievement'
+      }
     />
   ))
 

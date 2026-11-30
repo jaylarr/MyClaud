@@ -1,11 +1,21 @@
+# Preserve appId and productName across local/pilot builds; changing appId alters
+# Windows userData/profile identity and requires an upgrade/migration rehearsal.
 appId: com.electron.app
 productName: mya
 directories:
   buildResources: build
 files:
   - '!**/.vscode/*'
+  - '!.claude/**'
+  - '!favicon/**'
+  - '!the names I want/**'
   - '!src/*'
   - '!scripts/*'
+  - '!docs/**'
+  - '!designs/**'
+  - '!**/*.test.*'
+  - '!**/__tests__/**'
+  - '!*.md'
   - '!electron.vite.config.{js,ts,mjs,cjs}'
   - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
   - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
@@ -39,6 +49,8 @@ linux:
 appImage:
   artifactName: ${name}-${version}.${ext}
 npmRebuild: false
-publish:
-  provider: generic
-  url: https://example.com/auto-updates
+# Placeholder auto-update config disabled until public installer signing identity,
+# release channel, and update hosting ownership are decided by the owner.
+# publish:
+#   provider: generic
+#   url: https://example.com/auto-updates

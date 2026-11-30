@@ -17,6 +17,7 @@ import type { ProviderId } from '../../../shared/models'
 import { can } from '../../../shared/providers'
 import ProviderAccount from '../components/ProviderAccount'
 import SegmentBar from '../components/SegmentBar'
+import { useAccounts } from '../hooks/useAccounts'
 import type { AccountStore } from '../hooks/useAccount'
 import './AccountScreen.css'
 
@@ -109,12 +110,29 @@ function AccountScreen({ store, provider, onOpenLogins }: AccountScreenProps): R
   if (!can(provider, 'usage')) {
     return <ProviderAccount provider={provider} onOpenLogins={onOpenLogins} />
   }
-  return <ClaudeAccount store={store} />
+  return <ClaudeAccount store={store} onOpenLogins={onOpenLogins} />
 }
 
-function ClaudeAccount({ store }: { store: AccountStore }): React.JSX.Element {
+function ClaudeAccount({
+  store,
+  onOpenLogins
+}: {
+  store: AccountStore
+  onOpenLogins: () => void
+}): React.JSX.Element {
   const { data, now, checking, check } = store
   const { account } = data
+  const accountsStore = useAccounts()
+  const claudeAccounts = accountsStore.accounts.filter((a) => a.provider === 'claude')
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const inspected =
+    claudeAccounts.find((a) => a.id === selectedId) ??
+    claudeAccounts.find((a) => a.isDefault) ??
+    null
+  const effectiveUsage =
+    inspected && accountsStore.usageByAccount[inspected.id]
+      ? accountsStore.usageByAccount[inspected.id]!
+      : data.usage
   const titleRef = useRef<HTMLHeadingElement>(null)
   const [checked, setChecked] = useState('')
 
@@ -132,7 +150,7 @@ function ClaudeAccount({ store }: { store: AccountStore }): React.JSX.Element {
     }
   }
 
-  const rows = usageRows(data.usage, now)
+  const rows = usageRows(effectiveUsage, now)
   const alerts = limitAlerts(rows, now)
   const canCheck = account.kind === 'signed_out' || account.kind === 'unreadable'
 
@@ -161,7 +179,7 @@ function ClaudeAccount({ store }: { store: AccountStore }): React.JSX.Element {
           {account.kind === 'signed_out' && (
             <>
               <p className="account__text">
-                Not signed in to Claude Code, so agents can&apos;t run.
+                Not signed in to Claude Code, so Claude chats and workers can&apos;t run.
               </p>
               <ol className="account__steps">
                 <li>Open a terminal.</li>
@@ -194,6 +212,21 @@ function ClaudeAccount({ store }: { store: AccountStore }): React.JSX.Element {
           <section className="account__panel" aria-label="Usage">
             <div className="account__panel-head">
               <h2 className="account__panel-title">USAGE</h2>
+              {claudeAccounts.length > 1 && (
+                <select
+                  className="account__select"
+                  aria-label="Account for usage"
+                  value={inspected?.id ?? ''}
+                  onChange={(e) => setSelectedId(e.target.value || null)}
+                >
+                  {claudeAccounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.label}
+                      {acc.isDefault ? ' (default)' : ''}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
                 className="account__link"
@@ -239,6 +272,36 @@ function ClaudeAccount({ store }: { store: AccountStore }): React.JSX.Element {
             </span>
           </div>
         )}
+
+        <section className="account__panel" aria-label="Other providers">
+          <div className="account__panel-head">
+            <h2 className="account__panel-title">OTHER PROVIDERS</h2>
+            <button type="button" className="account__link" onClick={onOpenLogins}>
+              MANAGE ON LOGINS &gt;
+            </button>
+          </div>
+          <dl className="account__fields account__fields--two">
+            {(['codex', 'gemini'] as const).map((pid) => {
+              const list = accountsStore.accounts.filter((a) => a.provider === pid)
+              const ready = list.filter(
+                (a) => a.status === 'signed_in' || a.authReadiness === 'authenticated'
+              )
+              const label = pid === 'codex' ? 'CODEX' : 'GEMINI'
+              return (
+                <div key={pid} className="account__field">
+                  <dt>{label}</dt>
+                  <dd>
+                    {ready.length > 0
+                      ? `Ready (${ready.map((a) => a.label).join(', ')})`
+                      : list.length > 0
+                        ? `${list.length} account(s) — not signed in`
+                        : 'No accounts connected'}
+                  </dd>
+                </div>
+              )
+            })}
+          </dl>
+        </section>
       </div>
     </section>
   )

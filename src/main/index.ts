@@ -1,20 +1,24 @@
-import { app, shell, BrowserWindow } from 'electron'
+import { app, session, shell, BrowserWindow } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
+import { IpcChannel } from '../shared/ipc'
 import { startAccount } from './account'
+import { probeAccountStatus } from './accountAuth'
+import { defaultAccountRegistry } from './accountRegistry'
 import { appIcon, windowIconOptions } from './appIcon'
 import { stopRun } from './agent'
 import { closePopups, setupPopups } from './popupWindow'
 import { registerIpc } from './ipc'
 import { prefetchModels } from './models'
-import { getProvidersStatus } from './providerAuth'
+import { getOrchestratorCoordinator } from './orchestratorRuntime'
+import { getProvidersStatus, resolveAgyBinary } from './providerAuth'
 import { getProject, loadProject } from './settings'
 import { loadProgression, useProjectFrom } from './progressionStore'
 import { loadBosses, watchConversations } from './bosses'
 import { setFirstChatStart } from './chats'
 import { firstChatStart } from './startChoice'
 import { loadTasks } from './tasks'
-import { loadUsage } from './usage'
+import { flushUsage, loadUsage } from './usage'
 import { watchWindow } from './windowControls'
 
 // Matches --bg in the renderer tokens, so the window never flashes white on load.
@@ -50,7 +54,8 @@ function createWindow(): BrowserWindow {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true,
+      devTools: is.dev
     }
   })
 
@@ -66,11 +71,9 @@ function createWindow(): BrowserWindow {
     mainWindow.show()
   })
 
-  // A run belongs to this window. Stop it when the window goes away. The popup
-  // goes with it, so a hidden popup never keeps the app running.
+  // Keep background runs alive across window reloads/closes; app before-quit stops all runs.
   mainWindow.on('closed', () => {
     closePopups()
-    stopRun()
   })
 
   // Links never open inside the app. An http or https link opens in the system
@@ -80,12 +83,17 @@ function createWindow(): BrowserWindow {
     return { action: 'deny' }
   })
 
-  // Nothing may navigate the app window away from the app. A reload of the same
-  // page (development) is allowed.
-  mainWindow.webContents.on('will-navigate', (event) => {
+  // Nothing may navigate or redirect the app window away from the app. A reload of
+  // the same page (development) is allowed; webviews are always blocked.
+  const guardNavigation = (event: Electron.Event & { url: string }): void => {
     if (event.url === mainWindow.webContents.getURL()) return
     event.preventDefault()
-    if (isWebUrl(event.url)) shell.openExternal(event.url)
+    if (isWebUrl(event.url)) void shell.openExternal(event.url)
+  }
+  mainWindow.webContents.on('will-navigate', guardNavigation)
+  mainWindow.webContents.on('will-redirect', guardNavigation)
+  mainWindow.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault()
   })
 
   // Load the dev server URL in development, the built file in production.
@@ -101,6 +109,12 @@ app.whenReady().then(async () => {
   // Set app user model id for windows
   electronApp.setAppUserModelId('com.electron.app')
 
+  // Deny all browser permission requests/checks (camera, microphone, geolocation, etc.).
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+    callback(false)
+  })
+  session.defaultSession.setPermissionCheckHandler(() => false)
+
   // A packaged macOS app gets its icon from the bundle; in development the dock
   // would otherwise show the default Electron icon.
   if (is.dev && process.platform === 'darwin') {
@@ -113,12 +127,52 @@ app.whenReady().then(async () => {
   })
 
   await loadProject()
+  try {
+    const registry = await defaultAccountRegistry()
+    const mig = await registry.migrateLegacyAuthOnce()
+    if (mig.warning) console.warn('[accounts]', mig.warning)
+    // Auto-register Antigravity CLI (agy) as a discoverable account when installed;
+    // readiness starts unknown and updates asynchronously after probing.
+    const agyBin = await resolveAgyBinary().catch(() => null)
+    if (agyBin) {
+      const geminiAccounts = await registry.listRecords('gemini')
+      const hasAgyAccount = geminiAccounts.some((acc) => acc.connectionMethod === 'agy_keyring')
+      if (!hasAgyAccount) {
+        const created = await registry.createAccount({
+          provider: 'gemini',
+          label: 'Antigravity CLI',
+          connectionMethod: 'agy_keyring',
+          status: 'not_signed_in',
+          subscriptionType: 'Antigravity (Global Keyring)',
+          maxConcurrency: 1,
+          setAsDefault: false
+        })
+        await registry.updateAccount(created.id, {
+          hasCredential: false,
+          installState: 'installed',
+          authReadiness: 'unknown'
+        })
+        void probeAccountStatus(created.id)
+          .then(() => {
+            for (const win of BrowserWindow.getAllWindows()) {
+              if (!win.isDestroyed()) win.webContents.send(IpcChannel.AccountsChanged)
+            }
+          })
+          .catch(() => {})
+      }
+    }
+  } catch (err) {
+    console.error('[accounts] Legacy auth migration failed:', err instanceof Error ? err.message : err)
+  }
   // Start loading the model list and provider login status now, so both are ready in
   // memory when the window opens.
   prefetchModels(getProject()?.path ?? null)
   void getProvidersStatus()
   // Tasks cut off when the app last closed become stopped before anything reads them.
   await loadTasks()
+  await getOrchestratorCoordinator()
+    .initFromStore()
+    .catch((err) => console.error('[orchestrator] Could not load checkpoints:', err))
   // XP and achievements. A corrupt progression.json is kept aside and the app starts.
   useProjectFrom(() => getProject()?.path ?? null)
   await loadProgression()
@@ -138,9 +192,34 @@ app.whenReady().then(async () => {
   })
 })
 
-app.on('before-quit', () => {
+let shuttingDown = false
+let shutdownComplete = false
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms)
+    t.unref?.()
+  })
+}
+
+app.on('before-quit', (event) => {
+  if (shutdownComplete) return
+  event.preventDefault()
+  if (shuttingDown) return
+  shuttingDown = true
   closePopups()
   stopRun()
+  void Promise.race([
+    Promise.allSettled([
+      getOrchestratorCoordinator().cancelAllActive(4000),
+      getOrchestratorCoordinator().flushCheckpoints(),
+      flushUsage(2500)
+    ]),
+    delay(5000)
+  ]).finally(() => {
+    shutdownComplete = true
+    app.exit(0)
+  })
 })
 
 app.on('window-all-closed', () => {

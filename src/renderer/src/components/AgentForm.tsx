@@ -18,7 +18,10 @@ import {
   safeFileStem,
   TOOL_CHOICES
 } from '../../../shared/agentRules'
+import { providerOf } from '../../../shared/models'
 import { PROVIDERS, agentModelGroups, pinnedNote } from '../../../shared/providers'
+import type { AgentExecutionConfig } from '../../../shared/routing'
+import { useAccounts } from '../hooks/useAccounts'
 import AgentIcon from './AgentIcon'
 import './AgentForm.css'
 
@@ -199,11 +202,26 @@ function AgentFields({
   const [iconError, setIconError] = useState<string | null>(null)
   // A picked icon waits in the main process until saved. Dropped if not saved.
   const pendingIcon = useRef<string | null>(null)
+  const accountsStore = useAccounts()
+  const [routingConfig, setRoutingConfig] = useState<AgentExecutionConfig | null>(null)
+  const [routingDirty, setRoutingDirty] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    if (!detail?.filePath) return
+    void window.mya.agentRouting.get(detail.filePath).then((cfg) => {
+      if (active && cfg) setRoutingConfig(cfg)
+    })
+    return () => {
+      active = false
+    }
+  }, [detail?.filePath])
 
   const fileTools = detail?.tools ?? null
   const extraTools = (fileTools ?? []).filter((tool) => !isToolChoice(tool))
   const draft = toDraft(values, fileTools)
-  const dirty = JSON.stringify(draft) !== JSON.stringify(toDraft(initial, fileTools))
+  const dirty =
+    routingDirty || JSON.stringify(draft) !== JSON.stringify(toDraft(initial, fileTools))
 
   useEffect(() => {
     onDirtyChange(dirty)
@@ -309,6 +327,11 @@ function AgentFields({
         : await window.mya.agents.create(draft)
       if (result.ok) {
         pendingIcon.current = null
+        const targetPath = result.filePath
+        if (routingDirty) {
+          await window.mya.agentRouting.set(targetPath, isFollowChat ? null : routingConfig)
+          setRoutingDirty(false)
+        }
         onSaved()
         return
       }
@@ -327,6 +350,17 @@ function AgentFields({
   // The models, grouped by provider. A model this list does not know stays in its group.
   const modelGroups = agentModelGroups(MODEL_CHOICES, initial.model)
   const pinned = pinnedNote(values.model)
+  const isFollowChat = values.model === '' || values.model === 'inherit'
+  const agentProvider = providerOf(values.model)
+  const providerAccounts = accountsStore.accounts.filter((a) => a.provider === agentProvider)
+  const activeRouting: AgentExecutionConfig =
+    routingConfig && routingConfig.provider === agentProvider
+      ? routingConfig
+      : {
+          provider: agentProvider,
+          accountMode: 'default',
+          allowPaidApiFallback: false
+        }
 
   return (
     <form
@@ -540,7 +574,27 @@ function AgentFields({
             className="agent-form__input"
             value={values.model}
             aria-describedby={pinned ? `${id}-model-note` : undefined}
-            onChange={(event) => update({ model: event.target.value })}
+            onChange={(event) => {
+              const nextModel = event.target.value
+              update({ model: nextModel })
+              const nextFollow = nextModel === '' || nextModel === 'inherit'
+              const nextProvider = providerOf(nextModel)
+              if (nextFollow) {
+                if (routingConfig !== null) {
+                  setRoutingConfig(null)
+                  setRoutingDirty(true)
+                }
+              } else if (routingConfig && routingConfig.provider !== nextProvider) {
+                setRoutingConfig({
+                  provider: nextProvider,
+                  accountMode: 'default',
+                  accountId: null,
+                  accountPoolIds: undefined,
+                  allowPaidApiFallback: routingConfig.allowPaidApiFallback
+                })
+                setRoutingDirty(true)
+              }
+            }}
           >
             <option value="">Follow the chat</option>
             {initial.model === 'inherit' && (
@@ -560,6 +614,122 @@ function AgentFields({
             <p id={`${id}-model-note`} className="agent-form__note">
               {pinned}
             </p>
+          )}
+        </div>
+        <div className="agent-form__field">
+          <label htmlFor={`${id}-acct-mode`} className="agent-form__label">
+            ACCOUNT ROUTING
+          </label>
+          {isFollowChat ? (
+            <p className="agent-form__note">
+              Follows the active chat&apos;s provider and account. Pick a specific model above to
+              bind an account or pool.
+            </p>
+          ) : (
+            <>
+              <select
+                id={`${id}-acct-mode`}
+                className="agent-form__input"
+                value={activeRouting.accountMode}
+                onChange={(e) => {
+                  const mode = e.target.value as AgentExecutionConfig['accountMode']
+                  const defaultPool = providerAccounts
+                    .filter((a) => a.billingKind === 'subscription' && a.status === 'signed_in')
+                    .map((a) => a.id)
+                  const initialPool =
+                    defaultPool.length > 0 ? defaultPool : providerAccounts.map((a) => a.id)
+                  setRoutingConfig({
+                    ...activeRouting,
+                    provider: agentProvider,
+                    accountMode: mode,
+                    accountId: mode === 'specific' ? (providerAccounts[0]?.id ?? null) : null,
+                    accountPoolIds:
+                      mode === 'pool'
+                        ? activeRouting.accountPoolIds && activeRouting.accountPoolIds.length > 0
+                          ? activeRouting.accountPoolIds
+                          : initialPool
+                        : undefined
+                  })
+                  setRoutingDirty(true)
+                }}
+              >
+                <option value="default">Default for {PROVIDERS[agentProvider].label}</option>
+                <option value="specific" disabled={providerAccounts.length === 0}>
+                  Specific account
+                </option>
+                <option value="pool" disabled={providerAccounts.length === 0}>
+                  Round-robin pool
+                </option>
+              </select>
+              {activeRouting.accountMode === 'specific' && providerAccounts.length > 0 && (
+                <select
+                  className="agent-form__input"
+                  value={activeRouting.accountId ?? providerAccounts[0]?.id ?? ''}
+                  aria-label="Target account"
+                  onChange={(e) => {
+                    setRoutingConfig({
+                      ...activeRouting,
+                      provider: agentProvider,
+                      accountId: e.target.value
+                    })
+                    setRoutingDirty(true)
+                  }}
+                >
+                  {providerAccounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.label} ({a.status})
+                    </option>
+                  ))}
+                </select>
+              )}
+              {activeRouting.accountMode === 'pool' && providerAccounts.length > 0 && (
+                <div className="agent-form__tool-list" role="group" aria-label="Account pool members">
+                  {providerAccounts.map((a) => {
+                    const selectedIds = activeRouting.accountPoolIds ?? []
+                    const checked = selectedIds.includes(a.id)
+                    return (
+                      <label key={a.id} className="agent-form__check">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const nextPool = e.target.checked
+                              ? [...selectedIds, a.id]
+                              : selectedIds.filter((x) => x !== a.id)
+                            setRoutingConfig({
+                              ...activeRouting,
+                              provider: agentProvider,
+                              accountMode: 'pool',
+                              accountPoolIds: nextPool
+                            })
+                            setRoutingDirty(true)
+                          }}
+                        />
+                        {a.label} ({a.billingKind === 'api_key' ? 'API' : a.status})
+                      </label>
+                    )
+                  })}
+                </div>
+              )}
+              <label className="agent-form__check">
+                <input
+                  type="checkbox"
+                  checked={activeRouting.allowPaidApiFallback}
+                  onChange={(e) => {
+                    setRoutingConfig({
+                      ...activeRouting,
+                      provider: agentProvider,
+                      allowPaidApiFallback: e.target.checked
+                    })
+                    setRoutingDirty(true)
+                  }}
+                />
+                Allow paid API fallback
+              </label>
+              <p className="agent-form__note">
+                Stored in Mya routing sidecar only; never written into the agent .md file.
+              </p>
+            </>
           )}
         </div>
         <fieldset className="agent-form__scope">

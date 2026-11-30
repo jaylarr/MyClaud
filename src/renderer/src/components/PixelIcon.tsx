@@ -3,7 +3,17 @@
 // shape, so it shows whatever is behind the icon.
 
 export type PixelIconName =
-  'chat' | 'inbox' | 'agents' | 'mascots' | 'achievements' | 'gear' | 'search' | 'plus' | 'list' | 'image'
+  | 'chat'
+  | 'orchestrate'
+  | 'inbox'
+  | 'agents'
+  | 'mascots'
+  | 'achievements'
+  | 'gear'
+  | 'search'
+  | 'plus'
+  | 'list'
+  | 'image'
 
 type Shape = { width: number; height: number; path: string; holes?: boolean }
 
@@ -13,6 +23,12 @@ const SHAPES: Record<PixelIconName, Shape> = {
     height: 10,
     path: 'M1 1h8v5H1zM3 3h1v1H3zM5 3h1v1H5zM7 3h1v1H7zM2 6h2v1H2zM2 7h1v1H2z',
     holes: true
+  },
+  // Top orchestrator node branching down to two worker nodes on a 10x10 pixel grid.
+  orchestrate: {
+    width: 10,
+    height: 10,
+    path: 'M3 0h4v3H3zM4 3h2v2H4zM1 4h8v1H1zM1 5h2v2H1zM7 5h2v2H7zM0 7h4v3H0zM6 7h4v3H6z'
   },
   inbox: {
     width: 10,

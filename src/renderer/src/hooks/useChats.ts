@@ -19,7 +19,10 @@ export type ChatsStore = {
   // Each returns true when it worked. A chat that became the open one is reported to `onSwitched`
   // first, so the conversation on screen is replaced before anything else happens.
   open: (id: string) => Promise<boolean>
-  create: (provider: ProviderId) => Promise<{ ok: boolean; created: boolean }>
+  create: (
+    provider: ProviderId,
+    accountId?: string | null
+  ) => Promise<{ ok: boolean; created: boolean }>
   rename: (id: string, title: string) => Promise<boolean>
   pin: (id: string, pinned: boolean) => Promise<boolean>
   remove: (id: string) => Promise<boolean>
@@ -118,8 +121,11 @@ export function useChats(
   )
 
   const create = useCallback(
-    async (provider: ProviderId): Promise<{ ok: boolean; created: boolean }> => {
-      const done = await act(() => window.mya.chats.create(provider))
+    async (
+      provider: ProviderId,
+      accountId?: string | null
+    ): Promise<{ ok: boolean; created: boolean }> => {
+      const done = await act(() => window.mya.chats.create(provider, accountId))
       return done.ok ? { ok: true, created: done.result.created } : { ok: false, created: false }
     },
     [act]

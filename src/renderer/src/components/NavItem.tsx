@@ -9,6 +9,8 @@ type NavItemProps = {
   // The icon's color when it is not the current row: the trophy is --waiting.
   tone?: 'muted' | 'waiting'
   count?: number
+  // Accessible label for the count badge in full sidebar mode.
+  countLabel?: string
   // A red dot: something new to see here.
   dot?: boolean
   // What the dot means, for screen readers.
@@ -29,6 +31,7 @@ function NavItem({
   onClick,
   tone = 'muted',
   count,
+  countLabel,
   dot = false,
   dotLabel,
   dotSize = 'normal',
@@ -62,7 +65,7 @@ function NavItem({
       {showCount && (
         <span
           className="nav-item__count"
-          aria-label={rail ? undefined : `${count} unread`}
+          aria-label={rail ? undefined : (countLabel ?? `${count} unread`)}
           aria-hidden={rail ? 'true' : undefined}
         >
           {count}

@@ -22,6 +22,8 @@ export type ChatRecord = {
   id: string
   // Set when the chat is made. It can change only while the chat has no message and no session.
   provider: ProviderId
+  // Optional explicit account bound to this chat (null uses the provider's default account).
+  accountId: string | null
   title: string
   createdAt: number
   updatedAt: number
@@ -73,6 +75,7 @@ export function parseRecord(raw: unknown): ChatRecord | null {
   return {
     id,
     provider,
+    accountId: optString(raw.accountId),
     title,
     createdAt,
     updatedAt: whole(raw.updatedAt, createdAt),
@@ -157,6 +160,7 @@ export async function writeIndexFile(path: string, index: ChatIndex): Promise<vo
 export function newChatRecord(args: {
   id: string
   provider: ProviderId
+  accountId?: string | null
   now: number
   model?: string | null
   effort?: string | null
@@ -165,6 +169,7 @@ export function newChatRecord(args: {
   return {
     id: args.id,
     provider: args.provider,
+    accountId: args.accountId ?? null,
     title: args.title ?? DEFAULT_CHAT_TITLE,
     createdAt: args.now,
     updatedAt: args.now,
@@ -268,6 +273,7 @@ export function toSummary(chat: ChatRecord): ChatSummary {
   return {
     id: chat.id,
     provider: chat.provider,
+    accountId: chat.accountId,
     title: chat.title,
     createdAt: chat.createdAt,
     updatedAt: chat.updatedAt,
@@ -344,6 +350,7 @@ export function legacyToRecord(
   return {
     id: extra.id,
     provider,
+    accountId: null,
     title: extra.title && extra.title.trim() !== '' ? extra.title : DEFAULT_CHAT_TITLE,
     createdAt: extra.createdAt,
     updatedAt: Math.max(extra.updatedAt, extra.createdAt),

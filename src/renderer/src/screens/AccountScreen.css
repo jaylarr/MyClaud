@@ -275,3 +275,13 @@
 .account__swatch--error {
   background: var(--error);
 }
+
+.account__select {
+  padding: 6px 10px;
+  background: var(--bg);
+  border: var(--border) solid var(--line);
+  border-radius: 0;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}

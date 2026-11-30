@@ -1,8 +1,16 @@
 // Shared IPC contract between main, preload, and renderer.
 // Our own small types only: never raw Agent SDK messages.
 
-import type { AccountData } from './account'
+import type { AccountData, UsageData } from './account'
+import type { ConnectionMethod, PublicAccountView } from './accounts'
 import type { BossListItem, Fight, FightEvent } from './bosses'
+import type {
+  OrchestrationApproveOptions,
+  OrchestrationPlan,
+  OrchestrationRunState,
+  TaskTargetOverride
+} from './orchestration'
+import type { AgentExecutionConfig } from './routing'
 import type { ChatList, ChatSearchResults, ChatStarts, ChatsResult } from './chats'
 import type { AchievementsData, Equipped, Reward, RewardKind, UnlockNotice } from './achievements'
 import type { PastedImage } from './images'
@@ -139,7 +147,35 @@ export const IpcChannel = {
   ProvidersInstallCli: 'providers:install-cli',
   ProvidersCancelInstall: 'providers:cancel-install',
   // Main to the window that asked: where the install is, as one line from npm.
-  ProvidersInstallProgress: 'providers:install-progress'
+  ProvidersInstallProgress: 'providers:install-progress',
+  // Multi-account management (per-provider isolated credentials & routing).
+  AccountsList: 'accounts:list',
+  AccountsCreate: 'accounts:create',
+  AccountsRename: 'accounts:rename',
+  AccountsRemove: 'accounts:remove',
+  AccountsSetDefault: 'accounts:set-default',
+  AccountsLoginOAuth: 'accounts:login-oauth',
+  AccountsCancelLogin: 'accounts:cancel-login',
+  AccountsSaveApiKey: 'accounts:save-api-key',
+  AccountsLogout: 'accounts:logout',
+  AccountsProbe: 'accounts:probe',
+  AccountsProbeCapabilities: 'accounts:probeCapabilities',
+  AccountsRefreshAll: 'accounts:refreshAll',
+  AccountsUsageAll: 'accounts:usage-all',
+  AccountsChanged: 'accounts:changed',
+  AccountsAuthUrl: 'accounts:auth-url',
+  OrchestrationStart: 'orchestration:start',
+  OrchestrationApprove: 'orchestration:approve',
+  OrchestrationResume: 'orchestration:resume',
+  OrchestrationCancel: 'orchestration:cancel',
+  OrchestrationPromoteStaged: 'orchestration:promoteStaged',
+  OrchestrationDiscardStaged: 'orchestration:discardStaged',
+  OrchestrationList: 'orchestration:list',
+  OrchestrationGet: 'orchestration:get',
+  OrchestrationEvent: 'orchestration:event',
+  AgentRoutingGet: 'agent-routing:get',
+  AgentRoutingSet: 'agent-routing:set',
+  RunsGetActiveState: 'runs:get-active-state'
 } as const
 
 export type ProjectInfo = {
@@ -699,6 +735,18 @@ export type MyaApi = {
       permissionId: string,
       decision: PermissionDecision
     ) => Promise<{ ok: boolean }>
+    getActiveState: (chatId?: string | null) => Promise<{
+      running: boolean
+      requestId: string | null
+      chatId: string | null
+      accountId: string | null
+      pool: {
+        activeCount: number
+        queuedCount: number
+        maxGlobalConcurrency: number
+        activeRunIds: string[]
+      }
+    }>
     onEvent: (callback: (event: AgentEvent) => void) => () => void
   }
   agents: {
@@ -766,7 +814,10 @@ export type MyaApi = {
     // NEW CHAT, on the provider the dialog picked. The provider is fixed from then on. An empty
     // chat of the same provider that is already open is kept, and `created` is false. A provider
     // that is not signed in is refused with the code not_ready.
-    create: (provider: ProviderId) => Promise<ChatsResult<ChatList & { created: boolean }>>
+    create: (
+      provider: ProviderId,
+      accountId?: string | null
+    ) => Promise<ChatsResult<ChatList & { created: boolean }>>
     // What a new chat of each provider starts on, for the cards in the NEW CHAT dialog.
     starts: () => Promise<ChatsResult<{ starts: ChatStarts }>>
     // An empty or unchanged title is no change.
@@ -794,7 +845,7 @@ export type MyaApi = {
   }
   models: {
     // Fetched once per project folder, in the order the SDK returns.
-    list: () => Promise<ModelsResult>
+    list: (accountId?: string | null) => Promise<ModelsResult>
   }
   tasks: {
     // The open project's tasks, newest first.
@@ -903,6 +954,66 @@ export type MyaApi = {
     cancelInstall: (provider: CliProviderId) => Promise<{ ok: boolean }>
     onInstallProgress: (callback: (progress: InstallProgress) => void) => () => void
   }
+  accounts: {
+    list: (provider?: ProviderId) => Promise<PublicAccountView[]>
+    create: (input: {
+      provider: ProviderId
+      label: string
+      connectionMethod: ConnectionMethod
+      maxConcurrency?: number
+      setAsDefault?: boolean
+    }) => Promise<AccountMutationResult>
+    rename: (accountId: string, label: string) => Promise<AccountMutationResult>
+    remove: (accountId: string) => Promise<{ ok: boolean; error?: string }>
+    setDefault: (provider: ProviderId, accountId: string) => Promise<{ ok: boolean; error?: string }>
+    loginOAuth: (accountId: string) => Promise<AccountMutationResult>
+    cancelLogin: (accountId: string) => Promise<{ ok: boolean }>
+    saveApiKey: (accountId: string, apiKey: string) => Promise<AccountMutationResult>
+    logout: (accountId: string) => Promise<AccountMutationResult>
+    probe: (accountId: string) => Promise<AccountMutationResult>
+    probeCapabilities: (accountId: string, workspacePath?: string) => Promise<AccountMutationResult>
+    refreshAll: () => Promise<PublicAccountView[]>
+    usageAll: () => Promise<Record<string, UsageData>>
+    onChanged: (callback: () => void) => () => void
+    onAuthUrl: (callback: (payload: { accountId: string; url: string }) => void) => () => void
+  }
+  orchestration: {
+    start: (input: {
+      chatId: string
+      goal: string
+      plan?: OrchestrationPlan
+      orchestratorConfig?: AgentExecutionConfig
+      workerDefaultConfig?: AgentExecutionConfig
+      requireApproval?: boolean
+    }) => Promise<{ ok: true; state: OrchestrationRunState } | { ok: false; error: string }>
+    approve: (
+      runId: string,
+      taskOverridesOrOpts?: Record<string, TaskTargetOverride> | OrchestrationApproveOptions
+    ) => Promise<{ ok: boolean; error?: string }>
+    resume: (runId: string) => Promise<OrchestrationRunState | null>
+    cancel: (runId: string) => Promise<{ ok: boolean }>
+    promoteStaged?: (
+      runId: string
+    ) => Promise<{ ok: boolean; state?: OrchestrationRunState; error?: string }>
+    discardStaged?: (
+      runId: string
+    ) => Promise<{ ok: boolean; state?: OrchestrationRunState; error?: string }>
+    list: (chatId?: string) => Promise<OrchestrationRunState[]>
+    get: (runId: string) => Promise<OrchestrationRunState | null>
+    onEvent: (callback: (state: OrchestrationRunState) => void) => () => void
+  }
+  agentRouting: {
+    get: (filePath: string) => Promise<AgentExecutionConfig | null>
+    set: (filePath: string, config: AgentExecutionConfig | null) => Promise<{ ok: boolean }>
+  }
+}
+
+export type AccountMutationResult = {
+  ok: boolean
+  error?: string
+  code?: string
+  authUrl?: string
+  account?: PublicAccountView | null
 }
 
 // key is null before the open project has a conversation.

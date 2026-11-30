@@ -87,6 +87,6 @@
 
 .nav-item--rail .nav-item__dot {
   position: absolute;
-  top: 2px;
+  bottom: 2px;
   right: 2px;
 }

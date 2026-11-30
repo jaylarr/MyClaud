@@ -94,6 +94,8 @@ type ConversationScreenProps = {
   scrollTarget: ScrollTarget | null
   // The model picker's last row: NEW CHAT opens the dialog that picks who runs a chat.
   onNewChat: () => void
+  // Jumps to the dedicated ORCHESTRATE screen.
+  onOpenOrchestrate: () => void
 }
 
 // Consecutive tool cards share one wrapping row, as in the mockup. Tool calls
@@ -400,7 +402,8 @@ function ConversationScreen({
   onPartyTab,
   party,
   scrollTarget,
-  onNewChat
+  onNewChat,
+  onOpenOrchestrate
 }: ConversationScreenProps): React.JSX.Element {
   const { items, status, running, send, stop, answerPermission, loadHistory } = conversation
   const chatId = chat?.id ?? null
@@ -711,6 +714,13 @@ function ConversationScreen({
           </span>
         )}
         {/* Works during a run: a theme never touches the agent. */}
+        <button
+          type="button"
+          className="button button--secondary conversation__theme"
+          onClick={onOpenOrchestrate}
+        >
+          ORCHESTRATE ↗
+        </button>
         <button
           type="button"
           className="button button--secondary conversation__theme"

@@ -30,7 +30,8 @@ import {
   renameChatById
 } from './chats'
 import { getModels } from './models'
-import { loadSdk } from './sdk'
+import { defaultAccountRegistry } from './accountRegistry'
+import { loadSdk, withClaudeConfigDir } from './sdk'
 import { signedIn, startChoice } from './startChoice'
 
 // What HISTORY does with a project's chats. The window names a chat by its id only; every id is
@@ -77,7 +78,8 @@ export async function chatsHistory(projectPath: string | null): Promise<ChatHist
 
 export async function chatsCreate(
   projectPath: string | null,
-  rawProvider: unknown
+  rawProvider: unknown,
+  rawAccountId?: unknown
 ): Promise<ChatsResult<ChatList & { created: boolean }>> {
   if (!projectPath) return noProject()
   if (
@@ -89,8 +91,21 @@ export async function chatsCreate(
   const provider = rawProvider as ProviderId
   if (isRunning()) return busy()
   try {
-    // A chat can only start on a provider that is signed in.
-    if (!(await signedIn())[provider]) {
+    let accountId: string | null = null
+    if (typeof rawAccountId === 'string' && rawAccountId.trim() !== '') {
+      const registry = await defaultAccountRegistry()
+      const acc = await registry.getAccount(rawAccountId.trim())
+      if (!acc || acc.provider !== provider) {
+        return failure('invalid', 'That account does not belong to the chosen provider.')
+      }
+      if (acc.status !== 'signed_in') {
+        return failure(
+          'not_ready',
+          `Account "${acc.label}" is not signed in yet. Sign in on LOGINS.`
+        )
+      }
+      accountId = acc.id
+    } else if (!(await signedIn())[provider]) {
       return failure(
         'not_ready',
         `${PROVIDER_NAMES[provider]} isn't signed in, so a chat can't start on it yet. Sign in on LOGINS.`
@@ -99,7 +114,8 @@ export async function chatsCreate(
     const { created } = await createChat(
       projectPath,
       provider,
-      await startChoice(provider, projectPath)
+      await startChoice(provider, projectPath),
+      accountId
     )
     return withList(projectPath, { created })
   } catch (err) {
@@ -221,7 +237,12 @@ export async function chatsFork(
   }
   try {
     const sdk = await loadSdk()
-    const forked = await sdk.forkSession(chat.providerSessionId, { dir: projectPath })
+    const registry = await defaultAccountRegistry()
+    const account = await registry.resolveAccountForExecution(chat.provider, chat.accountId)
+    const configDir = account ? registry.resolveAccountDir(account) : undefined
+    const forked = await withClaudeConfigDir(configDir, () =>
+      sdk.forkSession(chat.providerSessionId!, { dir: projectPath })
+    )
     await addFork(projectPath, chat, forked.sessionId)
   } catch (err) {
     console.error('[chats] Could not fork a chat:', err instanceof Error ? err.message : err)

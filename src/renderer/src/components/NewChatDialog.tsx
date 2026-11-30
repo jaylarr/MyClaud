@@ -13,6 +13,7 @@ import {
   type CardState
 } from '../../../shared/providerCards'
 import { PROVIDERS, PROVIDER_ORDER } from '../../../shared/providers'
+import { useAccounts } from '../hooks/useAccounts'
 import { useProvidersStatus } from '../hooks/useProvidersStatus'
 import Dialog from './Dialog'
 import ProviderGlyph from './ProviderGlyph'
@@ -26,7 +27,7 @@ type NewChatDialogProps = {
   openIsEmpty: boolean
   onClose: () => void
   // START <PROVIDER> CHAT. Returns the reason it did not work, or null.
-  onStart: (provider: ProviderId) => Promise<string | null>
+  onStart: (provider: ProviderId, accountId?: string | null) => Promise<string | null>
   // "Sign in on LOGINS": closes the dialog and opens LOGINS.
   onSignIn: () => void
 }
@@ -43,8 +44,10 @@ function NewChatDialog({
   onSignIn
 }: NewChatDialogProps): React.JSX.Element {
   const { status } = useProvidersStatus(true)
+  const accountsStore = useAccounts()
   const [starts, setStarts] = useState<ChatStarts | null>(null)
   const [chosen, setChosen] = useState<ProviderId | null>(null)
+  const [chosenAccountId, setChosenAccountId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
   const nameId = useId()
@@ -65,6 +68,14 @@ function NewChatDialog({
 
   const states = {} as Record<ProviderId, CardState>
   for (const provider of PROVIDER_ORDER) {
+    const hasRegistryAccount = accountsStore.accounts.some(
+      (acc) => acc.provider === provider && acc.status === 'signed_in'
+    )
+    const cliInstalled = provider === 'claude' ? true : status?.[provider].installed === true
+    if (hasRegistryAccount && cliInstalled) {
+      states[provider] = 'ready'
+      continue
+    }
     states[provider] = cardState(provider, {
       claude:
         account.account.kind === 'loading'
@@ -82,6 +93,13 @@ function NewChatDialog({
     chosen !== null && states[chosen] === 'ready'
       ? chosen
       : initialSelection(current, states, PROVIDER_ORDER)
+  const readyAccounts = selected
+    ? accountsStore.accounts.filter((acc) => acc.provider === selected && acc.status === 'signed_in')
+    : []
+  const effectiveAccountId =
+    chosenAccountId && readyAccounts.some((a) => a.id === chosenAccountId)
+      ? chosenAccountId
+      : (readyAccounts.find((a) => a.isDefault)?.id ?? readyAccounts[0]?.id ?? null)
   // The selected card can change once the sign-ins are read (Codex turns out to be signed in and is
   // the current provider). The dialog put focus on the radio that was selected when it opened, so
   // while nothing has been chosen by hand, focus follows the selection.
@@ -106,7 +124,7 @@ function NewChatDialog({
     if (!selected || starting) return
     setStarting(true)
     setError(null)
-    const failed = await onStart(selected)
+    const failed = await onStart(selected, effectiveAccountId)
     setStarting(false)
     if (failed) setError(failed)
   }
@@ -226,6 +244,28 @@ function NewChatDialog({
           )
         })}
       </fieldset>
+
+      {readyAccounts.length > 0 && (
+        <div className="nc-footer-line nc-account-row">
+          <label className="nc-account-label" htmlFor={`${nameId}-account`}>
+            ACCOUNT
+          </label>
+          <select
+            id={`${nameId}-account`}
+            className="nc-account-select"
+            value={effectiveAccountId ?? ''}
+            onChange={(e) => setChosenAccountId(e.target.value || null)}
+          >
+            {readyAccounts.map((acc) => (
+              <option key={acc.id} value={acc.id}>
+                {acc.label}
+                {acc.email ? ` (${acc.email})` : ''}
+                {acc.isDefault ? ' — Default' : ''}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {error && (
         <p className="nc-error" role="alert">

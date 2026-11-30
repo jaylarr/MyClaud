@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { AccountData } from '../shared/account'
 import type { UnlockNotice } from '../shared/achievements'
 import type { FightEvent } from '../shared/bosses'
+import type { OrchestrationRunState } from '../shared/orchestration'
 import {
   IpcChannel,
   type AgentEvent,
@@ -23,6 +24,7 @@ const api: MyaApi = {
     stop: () => ipcRenderer.invoke(IpcChannel.AgentStop),
     answerPermission: (permissionId, decision) =>
       ipcRenderer.invoke(IpcChannel.AgentPermission, permissionId, decision),
+    getActiveState: (chatId) => ipcRenderer.invoke(IpcChannel.RunsGetActiveState, chatId),
     onEvent: (callback) => {
       const listener = (_event: IpcRendererEvent, agentEvent: AgentEvent): void =>
         callback(agentEvent)
@@ -71,7 +73,7 @@ const api: MyaApi = {
   chats: {
     list: () => ipcRenderer.invoke(IpcChannel.ChatsList),
     open: (id) => ipcRenderer.invoke(IpcChannel.ChatsOpen, id),
-    create: (provider) => ipcRenderer.invoke(IpcChannel.ChatsCreate, provider),
+    create: (provider, accountId) => ipcRenderer.invoke(IpcChannel.ChatsCreate, provider, accountId),
     starts: () => ipcRenderer.invoke(IpcChannel.ChatsStarts),
     rename: (id, title) => ipcRenderer.invoke(IpcChannel.ChatsRename, id, title),
     pin: (id, pinned) => ipcRenderer.invoke(IpcChannel.ChatsPin, id, pinned),
@@ -88,7 +90,7 @@ const api: MyaApi = {
     }
   },
   models: {
-    list: () => ipcRenderer.invoke(IpcChannel.ModelsList)
+    list: (accountId) => ipcRenderer.invoke(IpcChannel.ModelsList, accountId)
   },
   themes: {
     list: () => ipcRenderer.invoke(IpcChannel.ThemesList),
@@ -224,6 +226,64 @@ const api: MyaApi = {
         ipcRenderer.removeListener(IpcChannel.ProvidersInstallProgress, listener)
       }
     }
+  },
+  accounts: {
+    list: (provider) => ipcRenderer.invoke(IpcChannel.AccountsList, provider),
+    create: (input) => ipcRenderer.invoke(IpcChannel.AccountsCreate, input),
+    rename: (accountId, label) => ipcRenderer.invoke(IpcChannel.AccountsRename, accountId, label),
+    remove: (accountId) => ipcRenderer.invoke(IpcChannel.AccountsRemove, accountId),
+    setDefault: (provider, accountId) =>
+      ipcRenderer.invoke(IpcChannel.AccountsSetDefault, provider, accountId),
+    loginOAuth: (accountId) => ipcRenderer.invoke(IpcChannel.AccountsLoginOAuth, accountId),
+    cancelLogin: (accountId) => ipcRenderer.invoke(IpcChannel.AccountsCancelLogin, accountId),
+    saveApiKey: (accountId, apiKey) =>
+      ipcRenderer.invoke(IpcChannel.AccountsSaveApiKey, accountId, apiKey),
+    logout: (accountId) => ipcRenderer.invoke(IpcChannel.AccountsLogout, accountId),
+    probe: (accountId) => ipcRenderer.invoke(IpcChannel.AccountsProbe, accountId),
+    probeCapabilities: (accountId, workspacePath) =>
+      ipcRenderer.invoke(IpcChannel.AccountsProbeCapabilities, accountId, workspacePath),
+    refreshAll: () => ipcRenderer.invoke(IpcChannel.AccountsRefreshAll),
+    usageAll: () => ipcRenderer.invoke(IpcChannel.AccountsUsageAll),
+    onChanged: (callback) => {
+      const listener = (): void => callback()
+      ipcRenderer.on(IpcChannel.AccountsChanged, listener)
+      return () => {
+        ipcRenderer.removeListener(IpcChannel.AccountsChanged, listener)
+      }
+    },
+    onAuthUrl: (callback) => {
+      const listener = (
+        _event: IpcRendererEvent,
+        payload: { accountId: string; url: string }
+      ): void => callback(payload)
+      ipcRenderer.on(IpcChannel.AccountsAuthUrl, listener)
+      return () => {
+        ipcRenderer.removeListener(IpcChannel.AccountsAuthUrl, listener)
+      }
+    }
+  },
+  orchestration: {
+    start: (input) => ipcRenderer.invoke(IpcChannel.OrchestrationStart, input),
+    approve: (runId, taskOverridesOrOpts) =>
+      ipcRenderer.invoke(IpcChannel.OrchestrationApprove, runId, taskOverridesOrOpts),
+    resume: (runId) => ipcRenderer.invoke(IpcChannel.OrchestrationResume, runId),
+    cancel: (runId) => ipcRenderer.invoke(IpcChannel.OrchestrationCancel, runId),
+    promoteStaged: (runId) => ipcRenderer.invoke(IpcChannel.OrchestrationPromoteStaged, runId),
+    discardStaged: (runId) => ipcRenderer.invoke(IpcChannel.OrchestrationDiscardStaged, runId),
+    list: (chatId) => ipcRenderer.invoke(IpcChannel.OrchestrationList, chatId),
+    get: (runId) => ipcRenderer.invoke(IpcChannel.OrchestrationGet, runId),
+    onEvent: (callback) => {
+      const listener = (_event: IpcRendererEvent, state: OrchestrationRunState): void =>
+        callback(state)
+      ipcRenderer.on(IpcChannel.OrchestrationEvent, listener)
+      return () => {
+        ipcRenderer.removeListener(IpcChannel.OrchestrationEvent, listener)
+      }
+    }
+  },
+  agentRouting: {
+    get: (filePath) => ipcRenderer.invoke(IpcChannel.AgentRoutingGet, filePath),
+    set: (filePath, config) => ipcRenderer.invoke(IpcChannel.AgentRoutingSet, filePath, config)
   }
 }
 

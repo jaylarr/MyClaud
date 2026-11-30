@@ -11,7 +11,8 @@ export async function withIdleQuery<T>(
   cwd: string,
   ask: (query: Query) => Promise<T>,
   timeoutMs: number,
-  timeoutMessage: string
+  timeoutMessage: string,
+  env?: Record<string, string | undefined>
 ): Promise<T> {
   const input = createInputQueue<SDKUserMessage>()
   const abortController = new AbortController()
@@ -27,7 +28,7 @@ export async function withIdleQuery<T>(
       settingSources: ['user'],
       persistSession: false,
       abortController,
-      env: childEnv(),
+      env: env ?? childEnv(),
       ...claudeExecutable()
     }
     const query = sdk.query({ prompt: input.iterable, options })

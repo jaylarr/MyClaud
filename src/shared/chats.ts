@@ -17,6 +17,7 @@ export const PROVIDER_NAMES: Record<ProviderId, string> = {
 export type ChatSummary = {
   id: string
   provider: ProviderId
+  accountId?: string | null
   title: string
   createdAt: number
   updatedAt: number
