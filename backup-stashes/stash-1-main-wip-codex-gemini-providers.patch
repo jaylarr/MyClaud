@@ -1,0 +1,436 @@
+diff --git a/src/main/agent.ts b/src/main/agent.ts
+index 45a1070..17cdeb1 100644
+--- a/src/main/agent.ts
++++ b/src/main/agent.ts
+@@ -27,13 +27,20 @@ import { callBlock, hookBlock, winningAgent } from '../shared/agentGate'
+ import { withCall } from '../shared/callAgent'
+ import { labelText, toolLabel } from '../shared/toolLabel'
+ import { listAgents } from './agents'
+-import { getChatSession, setChatChoice, setChatSession, setChatTheme } from './chats'
++import {
++  getChatSession,
++  setChatChoice,
++  setChatSession,
++  setChatTheme,
++  setProviderSession
++} from './chats'
+ import { historyItems, type RecordedMessage, type SavedTask } from './history'
+ import { DENY_MESSAGE, forIpc, isAgentTool } from './ipcInput'
++import { executeCliProvider } from './cliProviders'
+ import { choiceForRun } from './modelChoice'
+ import { childEnv, loadSdk, type Sdk } from './sdk'
+ import { getDefaultChoice } from './settings'
+-import { AUTO, AUTO_CHOICE, isEffortLevel, type ModelChoice } from '../shared/models'
++import { AUTO, AUTO_CHOICE, isEffortLevel, providerOf, type ModelChoice } from '../shared/models'
+ import {
+   createInputQueue,
+   createMessageTracker,
+@@ -652,9 +659,6 @@ async function execute(run: Run): Promise<void> {
+   let thinking: { index: number; startedAt: number } | null = null
+ 
+   try {
+-    const sdk = await loadSdk()
+-    resumed = await sessionToResume(sdk, run)
+-
+     // The chat's model and thinking choice. AUTO means leave the option out, so
+     // Claude Code uses its own default. A saved choice that no longer fits is
+     // replaced, with a line saying so once.
+@@ -663,6 +667,38 @@ async function execute(run: Run): Promise<void> {
+     for (const text of picked.notices) emit(run, { requestId: run.requestId, type: 'notice', text })
+     const { model, effort } = run.choice
+ 
++    if (providerOf(model) !== 'claude') {
++      const cliResult = await executeCliProvider({
++        requestId: run.requestId,
++        cwd: run.cwd,
++        choice: run.choice,
++        abortController: run.abortController,
++        agents: run.agents,
++        input: run.input,
++        messages: run.messages,
++        emit: (event) => emit(run, event),
++        onReplyText: (text) => {
++          run.reply = text
++        },
++        onTaskEnded: ({ taskId, status, report, agent }) => {
++          notify((w) =>
++            w.taskEnded({
++              runId: run.requestId,
++              taskId,
++              status,
++              report,
++              agent
++            })
++          )
++        }
++      })
++      outcome = cliResult.outcome
++      return
++    }
++
++    const sdk = await loadSdk()
++    resumed = await sessionToResume(sdk, run)
++
+     const options: Options = {
+       cwd: run.cwd,
+       includePartialMessages: true,
+@@ -978,6 +1014,8 @@ export async function resetChat(
+     return { ok: false, error: { code: 'busy', message: 'A run is already in progress.' } }
+   }
+   await setChatSession(cwd, null)
++  await setProviderSession(cwd, 'codex', null)
++  await setProviderSession(cwd, 'gemini', null)
+   // The new chat starts from the saved defaults. With "Use for new chats too" the
+   // defaults are the last pick, so it starts on the same choice.
+   await setChatChoice(cwd, await getDefaultChoice())
+diff --git a/src/main/chats.ts b/src/main/chats.ts
+index ba80345..a54b309 100644
+--- a/src/main/chats.ts
++++ b/src/main/chats.ts
+@@ -14,9 +14,39 @@ import { isObject, readJsonFile, serialQueue, writeJsonFile } from './jsonFile'
+ 
+ const VERSION = 1
+ 
+-type Chat = { sessionId: string | null; choice: ModelChoice | null; theme: ThemeChoice | null }
++export type CliProvider = 'codex' | 'gemini'
++
++type Chat = {
++  sessionId: string | null
++  codexSessionId: string | null
++  geminiSessionId: string | null
++  choice: ModelChoice | null
++  theme: ThemeChoice | null
++}
+ type Chats = Record<string, Chat>
+ 
++const EMPTY_CHAT: Chat = {
++  sessionId: null,
++  codexSessionId: null,
++  geminiSessionId: null,
++  choice: null,
++  theme: null
++}
++
++function isEmptyChat(chat: Chat): boolean {
++  return (
++    chat.sessionId === null &&
++    chat.codexSessionId === null &&
++    chat.geminiSessionId === null &&
++    chat.choice === null &&
++    chat.theme === null
++  )
++}
++
++function optString(value: unknown): string | null {
++  return typeof value === 'string' && value !== '' ? value : null
++}
++
+ let cache: Chats | null = null
+ const queue = serialQueue()
+ 
+@@ -32,18 +62,21 @@ async function load(): Promise<Chats> {
+     if (isObject(raw) && raw.version === VERSION && isObject(raw.chats)) {
+       for (const [path, entry] of Object.entries(raw.chats)) {
+         if (!isObject(entry)) continue
+-        const sessionId =
+-          typeof entry.sessionId === 'string' && entry.sessionId !== '' ? entry.sessionId : null
+-        const choice =
+-          typeof entry.model === 'string' && typeof entry.effort === 'string'
+-            ? { model: entry.model, effort: entry.effort }
+-            : null
+-        const theme =
+-          typeof entry.themeId === 'string' && isValidFade(entry.fade)
+-            ? { themeId: entry.themeId, fade: entry.fade }
+-            : null
+-        if (sessionId !== null || choice !== null || theme !== null) {
+-          chats[path] = { sessionId, choice, theme }
++        const chat: Chat = {
++          sessionId: optString(entry.sessionId),
++          codexSessionId: optString(entry.codexSessionId),
++          geminiSessionId: optString(entry.geminiSessionId),
++          choice:
++            typeof entry.model === 'string' && typeof entry.effort === 'string'
++              ? { model: entry.model, effort: entry.effort }
++              : null,
++          theme:
++            typeof entry.themeId === 'string' && isValidFade(entry.fade)
++              ? { themeId: entry.themeId, fade: entry.fade }
++              : null
++        }
++        if (!isEmptyChat(chat)) {
++          chats[path] = chat
+         }
+       }
+     }
+@@ -57,11 +90,21 @@ async function load(): Promise<Chats> {
+ async function save(chats: Chats): Promise<void> {
+   const out: Record<
+     string,
+-    { sessionId?: string; model?: string; effort?: string; themeId?: string; fade?: number }
++    {
++      sessionId?: string
++      codexSessionId?: string
++      geminiSessionId?: string
++      model?: string
++      effort?: string
++      themeId?: string
++      fade?: number
++    }
+   > = {}
+   for (const [path, chat] of Object.entries(chats)) {
+     out[path] = {
+       ...(chat.sessionId !== null ? { sessionId: chat.sessionId } : {}),
++      ...(chat.codexSessionId !== null ? { codexSessionId: chat.codexSessionId } : {}),
++      ...(chat.geminiSessionId !== null ? { geminiSessionId: chat.geminiSessionId } : {}),
+       ...(chat.choice ? { model: chat.choice.model, effort: chat.choice.effort } : {}),
+       ...(chat.theme ? { themeId: chat.theme.themeId, fade: chat.theme.fade } : {})
+     }
+@@ -78,16 +121,18 @@ async function save(chats: Chats): Promise<void> {
+ function update(projectPath: string, change: (chat: Chat) => Chat): Promise<void> {
+   return queue(async () => {
+     const chats = await load()
+-    const before = chats[projectPath] ?? { sessionId: null, choice: null, theme: null }
++    const before = chats[projectPath] ?? EMPTY_CHAT
+     const after = change(before)
+     if (
+       after.sessionId === before.sessionId &&
++      after.codexSessionId === before.codexSessionId &&
++      after.geminiSessionId === before.geminiSessionId &&
+       after.choice === before.choice &&
+       after.theme === before.theme
+     ) {
+       return
+     }
+-    if (after.sessionId === null && after.choice === null && after.theme === null) {
++    if (isEmptyChat(after)) {
+       delete chats[projectPath]
+     } else {
+       chats[projectPath] = after
+@@ -108,6 +153,31 @@ export function setChatSession(projectPath: string, sessionId: string | null): P
+   )
+ }
+ 
++export function getProviderSession(
++  projectPath: string,
++  provider: CliProvider
++): Promise<string | null> {
++  return queue(async () => {
++    const chat = (await load())[projectPath]
++    if (!chat) return null
++    return provider === 'codex' ? chat.codexSessionId : chat.geminiSessionId
++  })
++}
++
++export function setProviderSession(
++  projectPath: string,
++  provider: CliProvider,
++  sessionId: string | null
++): Promise<void> {
++  return update(projectPath, (chat) => {
++    const current = provider === 'codex' ? chat.codexSessionId : chat.geminiSessionId
++    if (current === sessionId) return chat
++    return provider === 'codex'
++      ? { ...chat, codexSessionId: sessionId }
++      : { ...chat, geminiSessionId: sessionId }
++  })
++}
++
+ // The chat's saved model and thinking choice, or null when it has none yet (a new
+ // chat, or one saved before the picker).
+ export function getChatChoice(projectPath: string): Promise<ModelChoice | null> {
+@@ -144,8 +214,16 @@ export function dropThemeFromChats(themeId: string): Promise<void> {
+     for (const [path, chat] of Object.entries(chats)) {
+       if (chat.theme?.themeId !== themeId) continue
+       changed = true
+-      if (chat.sessionId === null && chat.choice === null) delete chats[path]
+-      else chats[path] = { ...chat, theme: null }
++      if (
++        chat.sessionId === null &&
++        chat.codexSessionId === null &&
++        chat.geminiSessionId === null &&
++        chat.choice === null
++      ) {
++        delete chats[path]
++      } else {
++        chats[path] = { ...chat, theme: null }
++      }
+     }
+     if (changed) await save(chats)
+   })
+diff --git a/src/main/models.ts b/src/main/models.ts
+index a6d865d..0575514 100644
+--- a/src/main/models.ts
++++ b/src/main/models.ts
+@@ -51,10 +51,10 @@ async function fetchModels(cwd: string): Promise<ModelsLoad> {
+     }
+   } catch (err) {
+     console.error(
+-      '[models] Could not load the model list:',
++      '[models] Could not load the Claude model list, falling back to Codex/Gemini models:',
+       err instanceof Error ? err.message : err
+     )
+-    return { ok: false, message: err instanceof Error ? err.message : String(err) }
++    return { ok: true, lists: modelLists([]) }
+   } finally {
+     clearTimeout(timer)
+   }
+diff --git a/src/shared/agentRules.ts b/src/shared/agentRules.ts
+index 9f68db2..6cf678d 100644
+--- a/src/shared/agentRules.ts
++++ b/src/shared/agentRules.ts
+@@ -14,7 +14,17 @@ export const TOOL_CHOICES = [
+   'WebSearch'
+ ] as const
+ 
+-export const MODEL_CHOICES = ['inherit', 'sonnet', 'opus', 'haiku', 'fable'] as const
++export const MODEL_CHOICES = [
++  'inherit',
++  'sonnet',
++  'opus',
++  'haiku',
++  'fable',
++  'codex:gpt-5.3-codex',
++  'codex:o4-mini',
++  'gemini:gemini-2.5-pro',
++  'gemini:gemini-2.5-flash'
++] as const
+ 
+ export function agentNameError(name: string): string | null {
+   const trimmed = name.trim()
+diff --git a/src/shared/models.ts b/src/shared/models.ts
+index b57282f..e681e0f 100644
+--- a/src/shared/models.ts
++++ b/src/shared/models.ts
+@@ -48,13 +48,53 @@ export type RawModelInfo = {
+   supportedEffortLevels?: readonly string[]
+ }
+ 
++export type ProviderId = 'claude' | 'codex' | 'gemini'
++
++export function providerOf(model: string): ProviderId {
++  if (model.startsWith('codex:')) return 'codex'
++  if (model.startsWith('gemini:')) return 'gemini'
++  return 'claude'
++}
++
++export function stripProvider(model: string): string {
++  const idx = model.indexOf(':')
++  return idx >= 0 ? model.slice(idx + 1) : model
++}
++
++export const EXTRA_MODELS: readonly ModelOption[] = [
++  {
++    value: 'codex:gpt-5.3-codex',
++    resolvedModel: 'gpt-5.3-codex',
++    name: 'Codex (GPT-5.3)',
++    description: 'OpenAI Codex agent for autonomous coding and terminal tasks.',
++    effortLevels: ['low', 'medium', 'high']
++  },
++  {
++    value: 'codex:o4-mini',
++    resolvedModel: 'o4-mini',
++    name: 'Codex (o4-mini)',
++    description: 'Fast OpenAI reasoning model for quick edits and debugging.',
++    effortLevels: ['low', 'medium', 'high']
++  },
++  {
++    value: 'gemini:gemini-2.5-pro',
++    resolvedModel: 'gemini-2.5-pro',
++    name: 'Gemini 2.5 Pro',
++    description: 'Google deep reasoning model for complex coding and architecture.',
++    effortLevels: []
++  },
++  {
++    value: 'gemini:gemini-2.5-flash',
++    resolvedModel: 'gemini-2.5-flash',
++    name: 'Gemini 2.5 Flash',
++    description: 'Fast Google model for everyday coding and quick tasks.',
++    effortLevels: []
++  }
++]
++
+ // The 'default' row is Claude Code's own default model: AUTO already means it, so it
+ // is not a row of its own, but its effort levels are the ones AUTO offers. Every
+-// other row stays, in the order the SDK gives them.
+-//
+-// Effort fields: a row that lists its levels has them. A row with supportsEffort
+-// false has none. When other rows have the fields and this one does not, it takes
+-// no level. When no row has them at all (an older Claude Code), they are unknown.
++// other row stays, in the order the SDK gives them, followed by Codex and Gemini.
+ export function modelLists(infos: readonly RawModelInfo[]): ModelLists {
+   const known = infos.some(
+     (info) => Array.isArray(info.supportedEffortLevels) || typeof info.supportsEffort === 'boolean'
+@@ -68,7 +108,7 @@ export function modelLists(infos: readonly RawModelInfo[]): ModelLists {
+     return known ? [] : null
+   }
+ 
+-  const models = infos
++  const claudeModels = infos
+     .filter((info) => info.value !== 'default')
+     .map((info): ModelOption => ({
+       value: info.value,
+@@ -77,6 +117,7 @@ export function modelLists(infos: readonly RawModelInfo[]): ModelLists {
+       description: info.description,
+       effortLevels: levelsOf(info)
+     }))
++  const models = [...claudeModels, ...EXTRA_MODELS]
+   const fallback = infos.find((info) => info.value === 'default')
+   const resolved = fallback?.resolvedModel ?? null
+   return {
+@@ -184,7 +225,14 @@ export function meterFill(effort: string): number | 'dotted' {
+ 
+ // --- Power and speed bars, and the copy -------------------------------------------
+ 
+-type Family = 'opus' | 'sonnet' | 'haiku'
++type Family =
++  | 'opus'
++  | 'sonnet'
++  | 'haiku'
++  | 'o4-mini'
++  | 'codex'
++  | 'gemini-2.5-pro'
++  | 'gemini-2.5-flash'
+ 
+ const FAMILIES: Record<Family, { power: number; speed: number; description: string }> = {
+   opus: {
+@@ -197,6 +245,26 @@ const FAMILIES: Record<Family, { power: number; speed: number; description: stri
+     power: 1,
+     speed: 3,
+     description: 'Fastest and lightest. Small edits and quick questions.'
++  },
++  'o4-mini': {
++    power: 2,
++    speed: 3,
++    description: 'Fast OpenAI reasoning model for quick edits and debugging.'
++  },
++  codex: {
++    power: 3,
++    speed: 2,
++    description: 'OpenAI Codex agent for autonomous coding and terminal tasks.'
++  },
++  'gemini-2.5-pro': {
++    power: 3,
++    speed: 2,
++    description: 'Google deep reasoning model for complex coding and architecture.'
++  },
++  'gemini-2.5-flash': {
++    power: 2,
++    speed: 3,
++    description: 'Fast Google model for everyday coding and quick tasks.'
+   }
+ }
+ 
+diff --git a/src/shared/noticeText.ts b/src/shared/noticeText.ts
+index 4dc2d5f..8e5b8e2 100644
+--- a/src/shared/noticeText.ts
++++ b/src/shared/noticeText.ts
+@@ -4,6 +4,9 @@ import type { AgentError } from './ipc'
+ export function errorText(error: AgentError): string {
+   switch (error.code) {
+     case 'not_signed_in':
++      if (error.message.startsWith('CODEX_LOGIN:') || error.message.startsWith('GEMINI_LOGIN:')) {
++        return error.message.replace(/^(CODEX_LOGIN:|GEMINI_LOGIN:)\s*/, '')
++      }
+       return 'MyClaud uses your Claude Code login. Open a terminal, run `claude`, sign in with /login, then try again.'
+     case 'api_key_in_use':
+       return 'An API key is set for Claude Code on this machine, so this would be billed to the API. Remove it and try again.'
