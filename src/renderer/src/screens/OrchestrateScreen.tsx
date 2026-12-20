@@ -17,10 +17,12 @@ import type {
   RunDeliverySummary,
   TaskTargetOverride,
   TokenUsageSummary,
+  ProjectVerificationProfile,
   WorkerRole,
   WorkerTaskStatus
 } from '../../../shared/orchestration'
 import { PROVIDERS, providerModels } from '../../../shared/providers'
+import { sumRunUsage } from '../../../shared/orchestration'
 import NoProject from '../components/NoProject'
 import { useAccounts } from '../hooks/useAccounts'
 import './OrchestrateScreen.css'
@@ -77,6 +79,7 @@ const DELIVERY_TONE: Record<DeliveryVerdict, 'pass' | 'warn' | 'fail'> = {
 
 const NEXT_ACTION_LABELS: Record<NonNullable<RunDeliverySummary['nextAction']>, string> = {
   choose_capable_worker: 'Choose capable worker',
+  retry_capability_check: 'Retry capability check',
   review_staged_changes: 'Review staged changes',
   retry_after_quota: 'Retry after quota reset',
   resolve_conflict: 'Resolve conflict',
@@ -146,7 +149,10 @@ function formatExactTokensLine(usage: TokenUsageSummary | undefined): string {
       : ''
   const outVal =
     typeof usage.outputTokens === 'number' ? usage.outputTokens.toLocaleString() : '—'
-  return `In ${inVal}${cachedPart} · Out ${outVal}`
+  const parts = [`In ${inVal}${cachedPart}`, `Out ${outVal}`]
+  if (usage.reportedInputTokens !== undefined) parts.push(`Reported input ${usage.reportedInputTokens.toLocaleString()}`)
+  if (usage.cacheReadTokens !== undefined) parts.push(`Cache reads ${usage.cacheReadTokens.toLocaleString()}`)
+  return parts.join(' · ')
 }
 
 function formatResetEta(resetsAt: number | null, nowMs: number): string {
@@ -164,54 +170,13 @@ function usagePillLabel(usage: TokenUsageSummary | undefined): string | null {
   if (!usage) return null
   const parts: string[] = []
   if (typeof usage.inputTokens === 'number') parts.push(`In ${formatTokens(usage.inputTokens)}`)
+  if (typeof usage.reportedInputTokens === 'number') parts.push(`Reported input ${formatTokens(usage.reportedInputTokens)}`)
+  if (typeof usage.cacheReadTokens === 'number') parts.push(`Cache reads ${formatTokens(usage.cacheReadTokens)}`)
   if (typeof usage.outputTokens === 'number') parts.push(`Out ${formatTokens(usage.outputTokens)}`)
-  if (typeof usage.costUsd === 'number' && usage.costUsd > 0) {
+  if (typeof usage.costUsd === 'number') {
     parts.push(`$${usage.costUsd.toFixed(3)}`)
   }
   return parts.length > 0 ? parts.join(' · ') : null
-}
-
-function sumRunUsage(run: OrchestrationRunState): TokenUsageSummary | null {
-  let input = 0
-  let cached = 0
-  let output = 0
-  let cost = 0
-  let hasInput = false
-  let hasCached = false
-  let hasOutput = false
-  let hasCost = false
-
-  const add = (u?: TokenUsageSummary): void => {
-    if (!u) return
-    if (typeof u.inputTokens === 'number') {
-      input += u.inputTokens
-      hasInput = true
-    }
-    if (typeof u.cachedInputTokens === 'number') {
-      cached += u.cachedInputTokens
-      hasCached = true
-    }
-    if (typeof u.outputTokens === 'number') {
-      output += u.outputTokens
-      hasOutput = true
-    }
-    if (typeof u.costUsd === 'number') {
-      cost += u.costUsd
-      hasCost = true
-    }
-  }
-
-  add(run.planner?.usage ?? run.liveActivity?.['planner']?.usage)
-  for (const task of run.plan.tasks) {
-    add(run.results[task.id]?.usage ?? run.liveActivity?.[task.id]?.usage)
-  }
-  if (!hasInput && !hasCached && !hasOutput && !hasCost) return null
-  return {
-    ...(hasInput ? { inputTokens: input } : {}),
-    ...(hasCached ? { cachedInputTokens: cached } : {}),
-    ...(hasOutput ? { outputTokens: output } : {}),
-    ...(hasCost ? { costUsd: cost } : {})
-  }
 }
 
 function liveThoughtMs(activity: LiveAgentActivity, nowMs: number, isActive: boolean): number {
@@ -341,7 +306,9 @@ function AgentTelemetryBadge({
   }, [isOpen])
 
   const shortModel = modelId ? stripProvider(modelId) : 'auto'
-  const effortTag = effort && effort !== 'auto' ? ` · ${formatEffortLabel(effort)}` : ''
+  const modelTier = provider === 'gemini' ? /-(low|medium|high|xhigh|max)$/i.exec(shortModel)?.[1] : undefined
+  const effectiveEffort = modelTier ?? effort
+  const effortTag = !modelTier && effort && effort !== 'auto' ? ` · ${formatEffortLabel(effort)}` : ''
   const tokensText = usagePillLabel(usage)
   const fiveHr = quota?.five_hour
   const sevenDay = quota?.seven_day
@@ -415,7 +382,7 @@ function AgentTelemetryBadge({
         </div>
         <div className="orch__tooltip-row">
           <span>Reasoning</span>
-          <strong>{formatEffortLabel(effort)}</strong>
+          <strong>{formatEffortLabel(effectiveEffort)}</strong>
         </div>
 
         <div className="orch__tooltip-sep" />
@@ -592,6 +559,11 @@ function OrchestrateScreen({
   const [workerModelId, setWorkerModelId] = useState('')
   const [workerEffort, setWorkerEffort] = useState<EffortLevel | 'auto'>('auto')
   const [requireApproval, setRequireApproval] = useState(true)
+  const [selectedProfile, setSelectedProfile] = useState<{
+    project: string
+    profile: ProjectVerificationProfile
+  } | null>(null)
+  const profile = selectedProfile?.project === project?.path ? selectedProfile?.profile : undefined
   const [launching, setLaunching] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [taskOverridesByRun, setTaskOverridesByRun] = useState<
@@ -722,6 +694,7 @@ function OrchestrateScreen({
         chatId: 'orchestrate',
         goal: goal.trim(),
         requireApproval,
+        ...(profile ? { verificationProfileId: profile.id } : {}),
         ...(selectedOrchestrator
           ? {
               orchestratorConfig: {
@@ -751,6 +724,7 @@ function OrchestrateScreen({
         setError(res.error)
       } else {
         setGoal('')
+        setSelectedProfile(null)
         setSelectedRunId(res.state.id)
         setComposing(false)
         setShowFullLog(false)
@@ -909,7 +883,7 @@ function OrchestrateScreen({
       const stagedEl = document.getElementById(`orch-staged-${run.id}`)
       stagedEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
       stagedEl?.focus()
-    } else if (action === 'retry_after_quota') {
+    } else if (action === 'retry_after_quota' || action === 'retry_capability_check') {
       if ((run.status === 'paused' || run.status === 'failed') && run.plan.tasks.length > 0) {
         void handleResume(run.id)
       } else {
@@ -989,6 +963,9 @@ function OrchestrateScreen({
                   : 'In progress')
 
     const checks = run.verification?.checks ?? []
+    const acceptance = Object.values(run.results).find((result) =>
+      result.deliveryEvidence?.acceptanceChecks.length
+    )?.deliveryEvidence?.acceptanceChecks ?? []
     const nextAction = delivery?.nextAction
     const showBlockedAction =
       (run.status === 'failed' || run.status === 'paused') &&
@@ -1001,7 +978,10 @@ function OrchestrateScreen({
       delivery?.verdict === 'needs_human_verification' ||
       delivery?.verdict === 'conflict'
     const resumable =
-      (run.status === 'paused' || run.status === 'failed') && run.plan.tasks.length > 0
+      !run.stagedPromotion && !run.cleanupRequiredReason &&
+      (run.status === 'paused' || run.status === 'failed') &&
+      (run.plan.tasks.length > 0 || Boolean(run.planningInputs)) &&
+      (!nextAction || nextAction === 'none')
     const runActionError = actionError?.runId === run.id ? actionError.message : null
     const isApproving = approvingRunId === run.id
     const isResuming = resumingRunId === run.id
@@ -1017,7 +997,7 @@ function OrchestrateScreen({
                 <span
                   className={`orch__square orch__square--${run.status}${live ? ' orch__square--pulse' : ''}`}
                 />
-                {STATUS_LABELS[run.status].toUpperCase()}
+                {run.pauseRequestedAt !== undefined ? 'PAUSING…' : STATUS_LABELS[run.status].toUpperCase()}
                 {durationText ? ` · ${durationText}` : ''}
               </span>
               <h2 className="orch__run-goal">{run.plan.goal}</h2>
@@ -1044,7 +1024,22 @@ function OrchestrateScreen({
                   {isResuming ? 'RESUMING...' : 'RESUME'}
                 </button>
               )}
-              {(live || run.status === 'awaiting_approval') && (
+              {live && (
+                <button
+                  type="button"
+                  className="button button--secondary button--small"
+                  disabled={run.pauseRequestedAt !== undefined}
+                  onClick={() => {
+                    void window.mya.orchestration.pause(run.id).then((res) => {
+                      if (!res.ok && res.error) setActionError({ runId: run.id, message: res.error })
+                    })
+                  }}
+                >
+                  PAUSE
+                </button>
+              )}
+              {(live || run.status === 'awaiting_approval' ||
+                (run.status === 'paused' && !run.stagedPromotion)) && (
                 <button
                   type="button"
                   className="button button--secondary button--small"
@@ -1104,6 +1099,30 @@ function OrchestrateScreen({
                 <span className="orch__muted">No host command checks</span>
               )}
             </div>
+            {(run.acceptanceProfile || acceptance.length > 0) && (
+              <div className="orch__checks-summary">
+                <span className="orch__verdict-kicker">INDEPENDENT ACCEPTANCE</span>
+                {acceptance.length ? (
+                  <ul className="orch__path-list">
+                    {acceptance.map((check) => (
+                      <li key={check.id}>
+                        <strong>{check.label}</strong>
+                        <span className="orch__muted">
+                          {' · Baseline '}
+                          {check.baselineOutcome === 'infrastructure_failure' ? 'unavailable'
+                            : check.baselinePassed === true ? 'passed'
+                            : check.baselinePassed === false ? 'failed' : 'unknown'}
+                          {' · Integration '}
+                          {check.integrationOutcome === 'infrastructure_failure' ? 'unavailable'
+                            : check.integrationPassed ? 'passed' : 'failed'}
+                        </span>
+                        {check.summary && <p className="orch__prose">{check.summary}</p>}
+                      </li>
+                    ))}
+                  </ul>
+                ) : <span className="orch__muted">{run.acceptanceProfile?.label} · Pending</span>}
+              </div>
+            )}
           </div>
 
           {showBlockedAction && (
@@ -1151,6 +1170,16 @@ function OrchestrateScreen({
                 {runTotalText ?? (live ? 'Waiting...' : 'Unknown (—)')}
               </span>
             </div>
+            {!!run.capabilityChecks?.length && (
+              <div className="orch__stat">
+                <span className="orch__stat-label">CAPABILITY CHECKS</span>
+                <span className="orch__stat-value">
+                  {run.capabilityChecks.filter((check) => check.supported).length}/{run.capabilityChecks.length} ready
+                  {' · '}
+                  {formatDurationMs(run.capabilityChecks.reduce((total, check) => total + check.durationMs, 0))}
+                </span>
+              </div>
+            )}
             <div className="orch__stat">
               <span className="orch__stat-label">VERIFICATION</span>
               <span className="orch__stat-value">
@@ -1204,6 +1233,12 @@ function OrchestrateScreen({
                 </ul>
               </div>
             )}
+            {run.stagedPromotion?.diffPreview && (
+              <details className="orch__staged-group">
+                <summary>Review patch preview</summary>
+                <pre className="orch__patch-preview">{run.stagedPromotion.diffPreview}</pre>
+              </details>
+            )}
             {run.stagedPromotion?.conflictPaths && run.stagedPromotion.conflictPaths.length > 0 && (
               <div className="orch__staged-group orch__staged-group--conflict">
                 <span className="orch__field-label">CONFLICT PATHS</span>
@@ -1225,7 +1260,8 @@ function OrchestrateScreen({
                     disabled={isPromoting || isDiscarding}
                     onClick={() => void handlePromoteStaged(run.id)}
                   >
-                    {isPromoting ? 'PROMOTING...' : 'PROMOTE STAGED CHANGES'}
+                    {isPromoting ? 'PROMOTING...' :
+                      delivery?.verdict === 'needs_human_verification' ? 'APPLY AFTER REVIEW' : 'PROMOTE STAGED CHANGES'}
                   </button>
                 )}
                 {window.mya.orchestration.discardStaged && (
@@ -1261,7 +1297,16 @@ function OrchestrateScreen({
               <div className="orch__authority-block">
                 <span className="orch__field-label">TARGET WORKING DIRECTORY</span>
                 <code className="orch__authority-cwd">{run.cwd}</code>
+                {run.baselineRevision && <code>Baseline {run.baselineRevision}</code>}
               </div>
+              {run.acceptanceProfile && (
+                <div className="orch__authority-block">
+                  <span className="orch__field-label">INDEPENDENT ACCEPTANCE</span>
+                  <strong>{run.acceptanceProfile.label}</strong>
+                  <code className="orch__authority-cwd">SHA-256 {run.acceptanceProfile.sha256}</code>
+                  <span className="orch__muted">Promotion requires your review.</span>
+                </div>
+              )}
               <div className="orch__authority-block">
                 <span className="orch__field-label">HOST VERIFICATION COMMANDS</span>
                 {run.plan.verificationCommands.length > 0 ? (
@@ -1289,7 +1334,7 @@ function OrchestrateScreen({
                         <span className="orch__perm-pill">{ROLE_LABELS[task.role]}</span>
                       </div>
                       <div className="orch__muted">
-                        Owned paths:{' '}
+                          {task.role === 'research_readonly' ? 'Read scope' : 'Owned paths'}{' '}
                         {task.ownedPaths.length > 0 ? (
                           <code>{task.ownedPaths.join(', ')}</code>
                         ) : (
@@ -1941,11 +1986,40 @@ function OrchestrateScreen({
                 </p>
               )}
 
+              <div className="orch__authority-block">
+                <span className="orch__field-label">INDEPENDENT ACCEPTANCE</span>
+                {profile && <span>{profile.label} · {profile.sha256.slice(0, 12)}</span>}
+                <div className="orch__run-actions">
+                  <button
+                    type="button"
+                    className="button button--secondary button--small"
+                    disabled={launching}
+                    onClick={() => {
+                      void window.mya.orchestration.selectVerificationProfile().then((res) => {
+                        if (res.ok && res.profile) {
+                          setSelectedProfile({ project: project.path, profile: res.profile })
+                          setError(null)
+                        } else if (!res.ok) setError(res.error)
+                      })
+                    }}
+                  >
+                    {profile ? 'CHANGE HARNESS' : 'CHOOSE .MJS HARNESS'}
+                  </button>
+                  {profile && (
+                    <button type="button" className="button button--secondary button--small"
+                      onClick={() => setSelectedProfile(null)}>
+                      REMOVE HARNESS
+                    </button>
+                  )}
+                </div>
+              </div>
+
               <div className="orch__launch-bar">
                 <label className="orch__check">
                   <input
                     type="checkbox"
-                    checked={requireApproval}
+                    checked={Boolean(profile) || requireApproval}
+                    disabled={Boolean(profile)}
                     onChange={(e) => setRequireApproval(e.target.checked)}
                   />
                   Review plan &amp; assign per-task models before running

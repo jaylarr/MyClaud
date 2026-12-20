@@ -4,6 +4,7 @@
 import { randomUUID } from 'crypto'
 import { join } from 'path'
 import {
+  app,
   BrowserWindow,
   ipcMain,
   screen,
@@ -408,6 +409,10 @@ function createPopupWindow(): BrowserWindow {
     }
   })
   window.setMenu(null)
+  window.webContents.on('preload-error', (_, __, error) => {
+    const detail = error.message.replace(/[\r\n]+/g, ' ').slice(0, 300)
+    console.error(`[startup] Mya ${app.getVersion()} popup preload failed: ${detail}`)
+  })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
   window.webContents.on('will-redirect', (event) => event.preventDefault())

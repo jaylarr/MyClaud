@@ -19,7 +19,7 @@ test('buildCodexArgs scopes permissions by role and preserves gpt-5.3-codex mode
   })
   assert.equal(ro.includes('-s'), true)
   assert.equal(ro.includes('read-only'), true)
-  assert.equal(ro.includes('windows.sandbox=unelevated'), true)
+  assert.equal(ro.includes('windows.sandbox=mxc'), true)
   assert.equal(ro.includes('--dangerously-bypass-approvals-and-sandbox'), false)
   assert.equal(ro.includes('gpt-5.3-codex'), true)
   assert.equal(ro.includes('--ephemeral'), true)
@@ -27,11 +27,11 @@ test('buildCodexArgs scopes permissions by role and preserves gpt-5.3-codex mode
   assert.equal(ro.includes('cli_auth_credentials_store=file'), true)
 
   const roLinux = buildCodexArgs({ role: 'research_readonly', platform: 'linux' })
-  assert.equal(roLinux.includes('windows.sandbox=unelevated'), false)
+  assert.equal(roLinux.includes('windows.sandbox=mxc'), false)
 
   const edit = buildCodexArgs({ role: 'workspace_edit', modelId: 'auto', platform: 'win32' })
   assert.equal(edit.includes('workspace-write'), true)
-  assert.equal(edit.includes('windows.sandbox=unelevated'), true)
+  assert.equal(edit.includes('windows.sandbox=mxc'), true)
   assert.equal(edit.includes('-m'), false)
 
   const full = buildCodexArgs({ role: 'interactive', threadId: 'th-1' })
@@ -88,7 +88,7 @@ test('buildCodexArgs forwards -C <cwd> before resume and preserves sandbox flags
     platform: 'win32'
   })
   assert.deepEqual(fresh.slice(0, 4), ['exec', '-C', 'C:\\temp\\my-proj', '--ephemeral'])
-  assert.equal(fresh.includes('windows.sandbox=unelevated'), true)
+  assert.equal(fresh.includes('windows.sandbox=mxc'), true)
   assert.equal(fresh.includes('workspace-write'), true)
   assert.equal(fresh.includes('--dangerously-bypass-approvals-and-sandbox'), false)
 

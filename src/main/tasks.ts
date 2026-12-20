@@ -199,7 +199,7 @@ function readRecord(raw: unknown): TaskRecord | null {
   }
 }
 
-function save(): Promise<void> {
+function save(requireAcknowledgement = false): Promise<void> {
   // The calls are for the loot only and stay in memory.
   // An undefined field is left out of the JSON.
   const snapshot = {
@@ -210,6 +210,7 @@ function save(): Promise<void> {
     try {
       await writeJsonFile(tasksPath(), snapshot)
     } catch (err) {
+      if (requireAcknowledgement) throw err
       console.error('[tasks] Could not save tasks.json:', err)
     }
   })
@@ -339,12 +340,10 @@ export type NewTask = {
   prompt: string
 }
 
-export async function startTask(input: NewTask): Promise<void> {
-  const list = await load()
-  if (find(input.id)) return
+function insertTask(list: TaskRecord[], input: NewTask, startedAt = Date.now()): TaskRecord {
   const prompt = cut(input.prompt)
   const provider = readProvider(input.provider)
-  list.push({
+  const task: TaskRecord = {
     ...input,
     ...(provider ? { provider } : {}),
     prompt: prompt.text,
@@ -353,13 +352,14 @@ export async function startTask(input: NewTask): Promise<void> {
     report: null,
     reportTruncated: false,
     activity: [],
-    startedAt: Date.now(),
+    startedAt,
     endedAt: null,
     seen: false,
     calls: [],
     loot: null,
     xp: null
-  })
+  }
+  list.push(task)
   // Keep the newest tasks of each project. Running or waiting ones always stay.
   const mine = list
     .filter((task) => task.projectPath === input.projectPath)
@@ -371,7 +371,52 @@ export async function startTask(input: NewTask): Promise<void> {
       .map((task) => task.id)
   )
   if (drop.size > 0) tasks = list.filter((task) => !drop.has(task.id))
+  return task
+}
+
+export async function startTask(input: NewTask): Promise<void> {
+  const list = await load()
+  if (find(input.id)) return
+  insertTask(list, input)
   await save()
+  notify()
+}
+
+export async function getOrchestrationAttemptFloor(runId: string, taskId: string): Promise<number> {
+  const prefix = `orch:${runId}:${taskId}:a`
+  let floor = 0
+  for (const task of await load()) {
+    if (!task.id.startsWith(prefix)) continue
+    const suffix = task.id.slice(prefix.length)
+    if (!/^[1-9]\d*$/.test(suffix)) continue
+    const ordinal = Number(suffix)
+    if (Number.isSafeInteger(ordinal) && ordinal < Number.MAX_SAFE_INTEGER) floor = Math.max(floor, ordinal)
+  }
+  return floor
+}
+
+// Mission checkpoints own these Inbox rows. Replaying a saved result also repairs a
+// previously stopped row if Mya exited between accepting the result and projecting it.
+export async function projectOrchestrationTask(
+  input: NewTask,
+  startedAt: number | undefined,
+  terminal?: { status: TaskEndStatus; report: string | null }
+): Promise<void> {
+  const list = await load()
+  const task = find(input.id) ?? insertTask(list, input, startedAt)
+  task.projectPath = input.projectPath
+  if (terminal) {
+    const report = terminal.report === null ? null : cut(terminal.report)
+    if (task.status !== terminal.status || task.report !== (report?.text ?? null)) {
+      task.status = terminal.status
+      task.report = report?.text ?? null
+      task.reportTruncated = report?.truncated ?? false
+      task.endedAt = Date.now()
+      task.seen = false
+    }
+    pending.delete(task.id)
+  }
+  await save(true)
   notify()
 }
 

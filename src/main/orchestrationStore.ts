@@ -329,14 +329,36 @@ export function createOrchestrationStore(
 
         let changed = false
         const updated = runs.map((run): OrchestrationRunState => {
-          if (!INTERRUPTED_STATUSES.has(run.status)) return run
+          if (!INTERRUPTED_STATUSES.has(run.status) &&
+              !(run.status === 'awaiting_approval' && run.cancelRequestedAt !== undefined)) return run
           changed = true
 
+          const cancelled = run.cancelRequestedAt !== undefined
+          delete run.pauseRequestedAt
+          const interruptedAt = Date.now()
+          for (const attempts of Object.values(run.attemptHistory ?? {})) {
+            for (const attempt of attempts) {
+              if (attempt.outcome !== undefined) continue
+              attempt.interruptedAt = interruptedAt
+              attempt.completedAt = interruptedAt
+              attempt.outcome = 'cancelled'
+              if (attempt.inbox) {
+                attempt.inbox.result = {
+                  status: 'cancelled',
+                  accepted: false,
+                  summary: 'Interrupted when Mya closed.'
+                }
+              }
+            }
+          }
           const nextStatuses = { ...run.taskStatuses }
           for (const [taskId, st] of Object.entries(nextStatuses)) {
             if (st === 'running' || st === 'queued') {
-              nextStatuses[taskId] = 'pending'
+              nextStatuses[taskId] = cancelled ? 'cancelled' : 'pending'
             }
+          }
+          if (cancelled) {
+            return { ...run, status: 'cancelled', taskStatuses: nextStatuses, endedAt: run.endedAt ?? interruptedAt }
           }
 
           const isLegacyV1 = run.formatVersion === 1

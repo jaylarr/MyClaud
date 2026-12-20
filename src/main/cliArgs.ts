@@ -4,9 +4,13 @@ export type PermissionRole =
   | 'workspace_edit_and_shell'
   | 'interactive'
 
+export const WINDOWS_CODEX_SANDBOX = 'mxc'
+
 export interface CliUsageStats {
   inputTokens?: number
   cachedInputTokens?: number
+  reportedInputTokens?: number
+  cacheReadTokens?: number
   outputTokens?: number
   totalTokens?: number
 }
@@ -75,10 +79,10 @@ export function buildCodexArgs(opts: CodexArgsOptions): string[] {
 
   const platform = opts.platform ?? process.platform
   if (opts.role === 'research_readonly') {
-    if (platform === 'win32') args.push('-c', 'windows.sandbox=unelevated')
+    if (platform === 'win32') args.push('-c', `windows.sandbox=${WINDOWS_CODEX_SANDBOX}`)
     args.push('-s', 'read-only')
   } else if (opts.role === 'workspace_edit') {
-    if (platform === 'win32') args.push('-c', 'windows.sandbox=unelevated')
+    if (platform === 'win32') args.push('-c', `windows.sandbox=${WINDOWS_CODEX_SANDBOX}`)
     args.push('-s', 'workspace-write')
   } else {
     args.push('--dangerously-bypass-approvals-and-sandbox')
@@ -142,7 +146,7 @@ export function buildAgyArgs(opts: AgyArgsOptions): string[] {
   return args
 }
 
-export function extractCliUsage(event: Record<string, unknown>): CliUsageStats | null {
+export function extractCliUsage(event: Record<string, unknown>, route?: 'agy'): CliUsageStats | null {
   const usage =
     event['usage'] && typeof event['usage'] === 'object' && !Array.isArray(event['usage'])
       ? (event['usage'] as Record<string, unknown>)
@@ -152,12 +156,24 @@ export function extractCliUsage(event: Record<string, unknown>): CliUsageStats |
   if (!usage) return null
 
   const num = (k: string): number | undefined =>
-    typeof usage[k] === 'number' && Number.isFinite(usage[k]) ? (usage[k] as number) : undefined
+    typeof usage[k] === 'number' && Number.isFinite(usage[k]) && (usage[k] as number) >= 0
+      ? (usage[k] as number)
+      : undefined
 
   const inputTokens = num('input_tokens') ?? num('inputTokens')
   const cachedInputTokens =
     num('cached_input_tokens') ?? num('cache_read_tokens') ?? num('cachedTokens')
   const outputTokens = num('output_tokens') ?? num('outputTokens')
+  if (route === 'agy') {
+    const totalTokens = num('total_tokens') ?? num('totalTokens')
+    if ([inputTokens, cachedInputTokens, outputTokens, totalTokens].every((value) => value === undefined)) return null
+    return {
+      ...(inputTokens !== undefined ? { reportedInputTokens: inputTokens } : {}),
+      ...(cachedInputTokens !== undefined ? { cacheReadTokens: cachedInputTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(totalTokens !== undefined ? { totalTokens } : {})
+    }
+  }
   const totalTokens =
     num('total_tokens') ??
     (inputTokens !== undefined && outputTokens !== undefined

@@ -1,17 +1,20 @@
 import { exec, execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { lstat, mkdir, readdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { lstat, mkdir, open, readdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type {
   AcceptanceCheckOutcome,
+  AcceptanceOutcome,
   AuditEvidence,
   DeliveryEvidence,
   OrchestrationTaskSpec,
+  ProjectVerificationProfile,
   VerificationCheckSummary,
   WorkerRole
 } from '../shared/orchestration.ts'
 import { parseTestRun } from '../shared/testRuns.ts'
+import { redactCliSecrets } from './cliStreamParser.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -210,6 +213,7 @@ function runShellCheck(
   timeoutMs: number,
   signal?: AbortSignal
 ): Promise<{ exitCode: number; output: string }> {
+  if (signal?.aborted) return Promise.resolve({ exitCode: -1, output: 'Verification was cancelled.' })
   return new Promise((resolvePromise) => {
     const child = exec(
       command,
@@ -324,12 +328,30 @@ export interface ReadOnlyEvidenceValidationResult {
   verifiedPaths: string[]
 }
 
-export interface AcceptanceCheckSpec {
+interface AcceptanceCheckIdentity {
   id: string
   label: string
   source: 'project_setting' | 'reviewed_plan' | 'immutable_harness'
-  command: string
 }
+
+export type AcceptanceCheckSpec = AcceptanceCheckIdentity & (
+  | { command: string }
+  | { source: 'immutable_harness'; profile: ProjectVerificationProfile }
+)
+
+export interface AcceptanceCheckResult {
+  passed: boolean
+  summary: string
+  outcome?: AcceptanceOutcome
+}
+
+export type ProfileAcceptanceRunner = (input: {
+  cwd: string
+  projectRoot: string
+  profile: ProjectVerificationProfile
+  timeoutMs: number
+  signal?: AbortSignal
+}) => Promise<AcceptanceCheckResult>
 
 export interface VerifyIntegratedPatchesOptions {
   projectRoot: string
@@ -339,6 +361,7 @@ export interface VerifyIntegratedPatchesOptions {
   patches: StagedTaskPatch[]
   approvedCommands: readonly string[]
   acceptanceChecks?: AcceptanceCheckSpec[]
+  runAcceptanceProfile?: ProfileAcceptanceRunner
   taskDependencyOrder?: readonly string[]
   baselineCheckCache?: Map<string, { passed: boolean; summary: string }>
   timeoutMs?: number
@@ -352,6 +375,7 @@ export interface VerifyIntegratedPatchesResult {
     checks: VerificationCheckSummary[]
   }
   mergedFiles: StagedPatchFileOp[]
+  diffPreview?: string
 }
 
 export function sha256Buffer(buf: Buffer): string {
@@ -422,6 +446,75 @@ async function resolveProjectScopedPath(
   }
 
   return { ok: true, relPath: canonicalRel, fullPath, isFile: st.isFile() }
+}
+
+export interface AuditFileSnippet {
+  path: string
+  content: string
+  endLine: number
+}
+
+const AUDIT_EXTENSIONS = new Set(['.mjs', '.js', '.ts', '.md', '.txt'])
+
+export async function collectAuditFileSnippets(
+  cwd: string,
+  task: OrchestrationTaskSpec
+): Promise<AuditFileSnippet[]> {
+  if (task.ownedPaths.length === 0) return []
+  const root = await realpath(cwd)
+  const snippets: AuditFileSnippet[] = []
+  const seen = new Set<string>()
+  let remaining = 12_000
+  for (const candidate of [...task.ownedPaths, ...(task.relevantFiles ?? [])].slice(0, 24)) {
+    if (remaining < 1 || snippets.length >= 6) break
+    const resolved = await resolveProjectScopedPath(root, root, candidate, task.ownedPaths)
+    if (
+      !resolved.ok ||
+      !resolved.isFile ||
+      !AUDIT_EXTENSIONS.has(extname(resolved.relPath).toLowerCase()) ||
+      seen.has(resolved.relPath.toLowerCase())
+    ) continue
+
+    const parts = resolved.relPath.split('/')
+    if (parts.some((part) => /^(?:\.|node_modules$|env$|private$)|credential|secret|password/i.test(part))) continue
+    let path = root
+    let regular = true
+    for (const part of parts) {
+      path = join(path, part)
+      const entry = await lstat(path).catch(() => null)
+      if (!entry || entry.isSymbolicLink()) {
+        regular = false
+        break
+      }
+    }
+    if (!regular) continue
+
+    const file = await open(resolved.fullPath, 'r').catch(() => null)
+    if (!file) continue
+    try {
+      const info = await file.stat()
+      if (!info.isFile() || info.nlink !== 1) continue
+      const limit = Math.min(2_400, remaining)
+      const buffer = Buffer.alloc(limit + 1)
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0)
+      const truncated = bytesRead > limit
+      let content = new TextDecoder('utf-8', { fatal: true }).decode(
+        buffer.subarray(0, Math.min(bytesRead, limit)),
+        { stream: truncated }
+      ).replace(/\r\n/g, '\n')
+      if (truncated) content = content.slice(0, Math.max(0, content.lastIndexOf('\n')))
+      if (!content.trim() || content.includes('\0') || /-----BEGIN [^-]*PRIVATE KEY-----/.test(content)) continue
+      if (redactCliSecrets(content) !== content) continue
+      seen.add(resolved.relPath.toLowerCase())
+      remaining -= content.length
+      snippets.push({ path: resolved.relPath, content, endLine: content.split('\n').length })
+    } catch {
+      // Binary, unreadable or concurrently removed files cannot supply audit evidence.
+    } finally {
+      await file.close()
+    }
+  }
+  return snippets
 }
 
 function escapeRegExp(text: string): string {
@@ -587,6 +680,7 @@ export async function validateReadOnlyEvidence(opts: {
   task: OrchestrationTaskSpec
   evidence?: AuditEvidence
   toolReads?: ToolReadRecord[]
+  suppliedSnippets?: readonly AuditFileSnippet[]
   acceptedPredecessors?: string[]
   summary?: string
 }): Promise<ReadOnlyEvidenceValidationResult> {
@@ -601,6 +695,9 @@ export async function validateReadOnlyEvidence(opts: {
   const rootReal = await realpath(opts.cwd).catch(() => resolve(opts.cwd))
   const verifiedSet = new Set<string>()
   const contentCache = new Map<string, string | null>()
+  const snippetByPath = opts.suppliedSnippets
+    ? new Map(opts.suppliedSnippets.map((snippet) => [snippet.path, snippet]))
+    : undefined
 
   const getFileContent = async (fullPath: string, isFile: boolean): Promise<string | null> => {
     if (!isFile) return null
@@ -662,6 +759,9 @@ export async function validateReadOnlyEvidence(opts: {
     if (!resolved.ok) {
       return { ok: false, reason: resolved.reason, verifiedPaths: [] }
     }
+    if (snippetByPath && !snippetByPath.has(resolved.relPath)) {
+      return { ok: false, reason: `No excerpt was supplied for "${resolved.relPath}".`, verifiedPaths: [] }
+    }
     verifiedSet.add(resolved.relPath)
   }
 
@@ -676,12 +776,27 @@ export async function validateReadOnlyEvidence(opts: {
     if (!resolved.ok) {
       return { ok: false, reason: resolved.reason, verifiedPaths: [] }
     }
-    const fileContent = await getFileContent(resolved.fullPath, resolved.isFile)
+    const predecessorCitation = /^([a-z\d_-]+),\s+(.+)$/i.exec(finding.evidenceRef.trim())
+    const predecessor = predecessorCitation?.[1]
+    if (predecessor && (!opts.task.dependsOn.includes(predecessor) ||
+        !(opts.acceptedPredecessors ?? opts.task.dependsOn).includes(predecessor))) {
+      return { ok: false, reason: `Finding on "${resolved.relPath}" cites an unaccepted predecessor "${predecessor}".`, verifiedPaths: [] }
+    }
+    const evidenceRef = predecessorCitation?.[2] ?? finding.evidenceRef
+    const snippet = snippetByPath?.get(resolved.relPath)
+    if (snippetByPath && (!snippet || !extractLineRange(evidenceRef))) {
+      return {
+        ok: false,
+        reason: `Finding on "${resolved.relPath}" must cite lines in a supplied excerpt.`,
+        verifiedPaths: []
+      }
+    }
+    const fileContent = snippet?.content ?? await getFileContent(resolved.fullPath, resolved.isFile)
     const refCheck = resolveFindingEvidenceRef(
       opts.cwd,
       resolved.relPath,
       fileContent,
-      finding.evidenceRef,
+      evidenceRef,
       opts.toolReads
     )
     if (!refCheck.ok) {
@@ -858,10 +973,10 @@ async function applyMergedFilesToWorktree(
 
 async function runAcceptanceCommand(
   cwd: string,
-  spec: AcceptanceCheckSpec,
+  spec: AcceptanceCheckIdentity & { command: string },
   timeoutMs: number,
   signal?: AbortSignal
-): Promise<{ passed: boolean; summary: string }> {
+): Promise<AcceptanceCheckResult> {
   const res = await runShellCheck(cwd, spec.command, timeoutMs, signal)
   const parsed = parseTestRun(spec.command, res.output, res.exitCode)
   const parsedFailed = typeof parsed.failed === 'number' ? parsed.failed : 0
@@ -894,6 +1009,14 @@ export async function verifyIntegratedPatches(
   opts: VerifyIntegratedPatchesOptions
 ): Promise<VerifyIntegratedPatchesResult> {
   const timeoutMs = opts.timeoutMs ?? 120_000
+  const runAcceptance = (cwd: string, check: AcceptanceCheckSpec): Promise<AcceptanceCheckResult> =>
+    'profile' in check
+      ? opts.runAcceptanceProfile?.({
+          cwd, projectRoot: opts.projectRoot, profile: check.profile, timeoutMs, signal: opts.signal
+        }) ?? Promise.resolve({
+          passed: false, outcome: 'infrastructure_failure', summary: 'The confined verifier is unavailable.'
+        })
+      : runAcceptanceCommand(cwd, check, timeoutMs, opts.signal)
   const emptyFail = (reason: string): VerifyIntegratedPatchesResult => ({
     deliveryEvidence: {
       schemaVersion: 1,
@@ -952,19 +1075,19 @@ export async function verifyIntegratedPatches(
     }
 
     const acceptanceSpecs = opts.acceptanceChecks ?? []
-    const baselineResults = new Map<string, { passed: boolean; summary: string }>()
+    const baselineResults = new Map<string, AcceptanceCheckResult>()
 
     for (const check of acceptanceSpecs) {
       if (opts.signal?.aborted) {
         return emptyFail('Integration verification aborted during baseline checks.')
       }
-      const cached = opts.baselineCheckCache?.get(check.id)
+      const cached = 'command' in check ? opts.baselineCheckCache?.get(check.id) : undefined
       if (cached) {
         baselineResults.set(check.id, cached)
       } else {
-        const baseRes = await runAcceptanceCommand(integrationDir, check, timeoutMs, opts.signal)
+        const baseRes = await runAcceptance(integrationDir, check)
         baselineResults.set(check.id, baseRes)
-        opts.baselineCheckCache?.set(check.id, baseRes)
+        if ('command' in check) opts.baselineCheckCache?.set(check.id, baseRes)
       }
     }
 
@@ -989,6 +1112,44 @@ export async function verifyIntegratedPatches(
           commandReport: { passed: false, checks: [] },
           mergedFiles
         }
+      }
+    }
+    const trackedPreview = mergedFiles.length
+      ? await runGit(integrationDir, ['diff', '--no-ext-diff', '--no-textconv', '--unified=2', 'HEAD', '--']).catch(() => '')
+      : ''
+    const addedPreview = mergedFiles.filter((op) => op.op === 'add').map((op) => {
+      const bytes = Buffer.from(op.contentBase64 ?? '', 'base64').subarray(0, 1_200)
+      return bytes.includes(0)
+        ? `New binary file ${op.relPath}`
+        : `+++ ${op.relPath}\n${bytes.toString('utf8').split(/\r?\n/, 12).map((line) => `+${line}`).join('\n')}`
+    })
+    const diff = redactCliSecrets([trackedPreview, ...addedPreview].filter(Boolean).join('\n\n'))
+    const diffPreview = diff.length > 5_000 ? `${diff.slice(0, 5_000)}\n… Preview shortened` : diff || undefined
+
+    const profiled = acceptanceSpecs.some((check) => 'profile' in check)
+    const fingerprint = async (): Promise<string> => {
+      const [tracked, index, ...paths] = await Promise.all([
+        runGit(integrationDir, ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--']),
+        runGit(integrationDir, ['ls-files', '--stage', '-z']),
+        ...mergedFiles.map(async (op) => {
+          const file = resolve(integrationDir, op.relPath)
+          const info = await lstat(file).catch(() => null)
+          if (op.op === 'delete' && !info) return [op.relPath, null]
+          const exact = info?.isFile() && relative(file, await realpath(file)) === ''
+          if (!exact) throw new Error(`A staged file became unavailable: ${op.relPath}`)
+          const hash = sha256Buffer(await readFile(file))
+          if (hash !== op.postHash) throw new Error(`A staged file changed during verification: ${op.relPath}`)
+          return [op.relPath, hash]
+        })
+      ])
+      return sha256Buffer(Buffer.from(JSON.stringify([tracked, index, paths])))
+    }
+    let integrationFingerprint: string | undefined
+    if (profiled) {
+      try {
+        integrationFingerprint = await fingerprint()
+      } catch (error) {
+        return emptyFail(error instanceof Error ? error.message : 'Could not fingerprint the integration tree.')
       }
     }
 
@@ -1017,15 +1178,26 @@ export async function verifyIntegratedPatches(
         }
       }
       const baseRes = baselineResults.get(check.id)
-      const intRes = await runAcceptanceCommand(integrationDir, check, timeoutMs, opts.signal)
+      const intRes = await runAcceptance(integrationDir, check)
       acceptanceOutcomes.push({
         id: check.id,
         label: check.label,
         source: check.source,
-        ...(baseRes ? { baselinePassed: baseRes.passed } : {}),
+        ...(baseRes && baseRes.outcome !== 'infrastructure_failure' ? { baselinePassed: baseRes.passed } : {}),
         integrationPassed: intRes.passed,
-        summary: intRes.summary
+        summary: intRes.summary,
+        ...(baseRes?.outcome ? { baselineOutcome: baseRes.outcome } : {}),
+        ...(intRes.outcome ? { integrationOutcome: intRes.outcome } : {})
       })
+    }
+    if (integrationFingerprint !== undefined) {
+      try {
+        if (await fingerprint() !== integrationFingerprint) {
+          return emptyFail('Verification changed the tracked integration tree or Git index.')
+        }
+      } catch (error) {
+        return emptyFail(error instanceof Error ? error.message : 'Could not confirm the tested patch.')
+      }
     }
 
     let verdict: DeliveryEvidence['verdict']
@@ -1034,6 +1206,10 @@ export async function verifyIntegratedPatches(
     if (!commandReport.passed) {
       verdict = 'not_delivered'
       reason = 'One or more approved verification commands failed on the integration worktree.'
+    } else if (acceptanceOutcomes.some((check) => check.integrationOutcome === 'infrastructure_failure' ||
+      check.baselineOutcome === 'infrastructure_failure')) {
+      verdict = mergedFiles.length > 0 ? 'needs_human_verification' : 'not_delivered'
+      reason = 'Independent acceptance could not run to completion. Review the verifier details before delivery.'
     } else if (acceptanceOutcomes.length > 0) {
       const failedIntegration = acceptanceOutcomes.filter((c) => !c.integrationPassed)
       if (failedIntegration.length > 0) {
@@ -1071,7 +1247,8 @@ export async function verifyIntegratedPatches(
         reason
       },
       commandReport,
-      mergedFiles
+      mergedFiles,
+      diffPreview
     }
   } finally {
     await runGit(opts.projectRoot, ['worktree', 'remove', '--force', integrationDir]).catch(

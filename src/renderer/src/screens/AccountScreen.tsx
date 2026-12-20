@@ -161,7 +161,7 @@ function ClaudeAccount({
           ACCOUNT
         </h1>
         <p className="account__subtitle">
-          The Claude Code sign-in every agent in {APP_NAME} runs on.
+          Claude Code sign-in and usage for {APP_NAME}.
         </p>
       </header>
 

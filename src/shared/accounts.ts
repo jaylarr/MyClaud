@@ -39,6 +39,7 @@ export interface RoleCapabilityResult {
   errorCode?: string
   reason?: string
   timedOut?: boolean
+  expiresAt?: number
 }
 
 export interface AccountRateLimit {

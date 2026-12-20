@@ -7,6 +7,8 @@ export default defineConfig({
   main: {},
   preload: {
     build: {
+      isolatedEntries: true,
+      externalizeDeps: false,
       rollupOptions: {
         input: {
           index: resolve('src/preload/index.ts'),

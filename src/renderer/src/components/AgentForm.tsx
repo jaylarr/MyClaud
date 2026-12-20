@@ -99,7 +99,7 @@ function AgentForm(props: AgentFormProps): React.JSX.Element {
   }
 
   const newScope = props.target.kind === 'new' ? props.target.scope : 'global'
-  return <AgentFields {...props} detail={load.detail} newScope={newScope} />
+  return <AgentFields key={load.detail?.filePath ?? 'new'} {...props} detail={load.detail} newScope={newScope} />
 }
 
 type Values = {
@@ -205,12 +205,21 @@ function AgentFields({
   const accountsStore = useAccounts()
   const [routingConfig, setRoutingConfig] = useState<AgentExecutionConfig | null>(null)
   const [routingDirty, setRoutingDirty] = useState(false)
+  const [routingStatus, setRoutingStatus] = useState<'loading' | 'ready' | 'failed'>(
+    detail?.filePath ? 'loading' : 'ready'
+  )
+  const savedDraft = useRef<{ path: string; fingerprint: string; modifiedTime?: number } | null>(null)
 
   useEffect(() => {
     let active = true
     if (!detail?.filePath) return
     void window.mya.agentRouting.get(detail.filePath).then((cfg) => {
-      if (active && cfg) setRoutingConfig(cfg)
+      if (active) {
+        setRoutingConfig(cfg)
+        setRoutingStatus('ready')
+      }
+    }).catch(() => {
+      if (active) setRoutingStatus('failed')
     })
     return () => {
       active = false
@@ -322,14 +331,30 @@ function AgentFields({
     setFormError(null)
     setConflict(false)
     try {
-      const result = detail
-        ? await window.mya.agents.update(detail.filePath, draft, detail.modifiedTime)
-        : await window.mya.agents.create(draft)
+      const fingerprint = JSON.stringify(draft)
+      const retry = savedDraft.current
+      const result = retry?.fingerprint === fingerprint
+        ? { ok: true as const, filePath: retry.path }
+        : retry?.modifiedTime !== undefined
+          ? await window.mya.agents.update(retry.path, draft, retry.modifiedTime)
+          : detail
+            ? await window.mya.agents.update(detail.filePath, draft, detail.modifiedTime)
+            : await window.mya.agents.create(draft)
       if (result.ok) {
         pendingIcon.current = null
         const targetPath = result.filePath
         if (routingDirty) {
-          await window.mya.agentRouting.set(targetPath, isFollowChat ? null : routingConfig)
+          if (retry?.fingerprint !== fingerprint) {
+            savedDraft.current = { path: targetPath, fingerprint }
+            const saved = await window.mya.agents.read(targetPath)
+            if (saved.ok) savedDraft.current.modifiedTime = saved.agent.modifiedTime
+          }
+          const result = await window.mya.agentRouting.set(targetPath, isFollowChat ? null : routingConfig)
+          if (!result.ok) {
+            setFormError('Agent file saved. Account routing could not be saved. Save again to retry routing.')
+            return
+          }
+          savedDraft.current = null
           setRoutingDirty(false)
         }
         onSaved()
@@ -573,6 +598,7 @@ function AgentFields({
             id={`${id}-model`}
             className="agent-form__input"
             value={values.model}
+            disabled={routingStatus !== 'ready'}
             aria-describedby={pinned ? `${id}-model-note` : undefined}
             onChange={(event) => {
               const nextModel = event.target.value
@@ -620,7 +646,11 @@ function AgentFields({
           <label htmlFor={`${id}-acct-mode`} className="agent-form__label">
             ACCOUNT ROUTING
           </label>
-          {isFollowChat ? (
+          {routingStatus !== 'ready' ? (
+            <p className="agent-form__note" role="status">
+              {routingStatus === 'loading' ? 'Loading saved routing…' : 'Routing could not load. Reopen the agent to retry.'}
+            </p>
+          ) : isFollowChat ? (
             <p className="agent-form__note">
               Follows the active chat&apos;s provider and account. Pick a specific model above to
               bind an account or pool.

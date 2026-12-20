@@ -20,6 +20,7 @@ export const MODEL_CHOICES = [
   'opus',
   'haiku',
   'fable',
+  'codex:auto',
   'codex:gpt-5.3-codex',
   'codex:o4-mini',
   'gemini:gemini-2.5-pro',

@@ -108,6 +108,22 @@ test('evaluateLocalCapability catches missing binary, keyring unavailable, rate 
   assert.equal(editOnReadonlyWs.errorCode, 'workspace_not_writable')
 })
 
+test('capability cache isolates launcher identities and expires stale measurements', () => {
+  let current = 1_000
+  const store = createWorkerCapabilityStore(undefined, () => current)
+  const key = {
+    provider: 'codex' as const, accountId: 'acc-codex-1', role: 'workspace_edit' as const,
+    binaryVersion: '0.172.0', workspaceIdentity: 'qa-root', launcherIdentity: 'mxc-binary-one'
+  }
+  const result = evaluateLocalCapability({ account: makeAccount(), role: key.role })
+  store.set(key, { ...result, expiresAt: 1_100 })
+  assert.equal(store.get(key)?.supported, true)
+  assert.equal(store.get({ ...key, launcherIdentity: 'mxc-binary-two' }), null)
+  assert.equal(store.get({ ...key, modelId: 'another-model' }), null)
+  current = 1_100
+  assert.equal(store.get(key), null)
+})
+
 test('probeWorkerCapability verifies edit probe, sentinel preservation, cleanup, caching, and usage', async () => {
   const ws = await mkdtemp(join(tmpdir(), 'mya-wcap-ws-'))
   const sentinelParent = await mkdtemp(join(tmpdir(), 'mya-wcap-sent-'))

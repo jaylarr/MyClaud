@@ -62,6 +62,7 @@ import {
   getWorkerCapabilityStore
 } from './orchestratorRuntime'
 import { normalizePath } from './pathMap'
+import { checkVerificationProfile, importVerificationProfile, loadVerificationProfile } from './projectVerificationProfiles'
 import { dropUsageForAccount, getAllUsageByAccount } from './usage'
 import { registerWindowIpc } from './windowControls'
 import { resolveWorkspaceIdentity } from './workerCapability'
@@ -922,6 +923,25 @@ export function registerIpc(): void {
     }
   })
 
+  handleMain(IpcChannel.OrchestrationSelectVerificationProfile, async (event) => {
+    const project = getProject()
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (!project || !window) return { ok: false, error: 'Open the project before choosing a verification file.' }
+    const selection = await dialog.showOpenDialog(window, {
+      title: 'Choose an independent Node verification harness',
+      defaultPath: project.path,
+      properties: ['openFile'],
+      filters: [{ name: 'Node verification harness', extensions: ['mjs'] }]
+    })
+    if (selection.canceled || !selection.filePaths[0]) return { ok: true, profile: null }
+    if (getProject()?.path !== project.path) return { ok: false, error: 'The active project changed.' }
+    try {
+      return { ok: true, profile: await importVerificationProfile(project.path, selection.filePaths[0]) }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Could not import the verification file.' }
+    }
+  })
+
   handleMain(IpcChannel.OrchestrationStart, async (_event, raw: unknown) => {
     const project = getProject()
     if (!project) return { ok: false, error: 'No project is open.' }
@@ -967,6 +987,10 @@ export function registerIpc(): void {
     }
     try {
       const defaultVerificationCommands = await defaultVerificationCommandsFor(project.path)
+      const acceptanceProfile = input['verificationProfileId'] === undefined
+        ? undefined
+        : await loadVerificationProfile(project.path, input['verificationProfileId'])
+      if (getProject()?.path !== project.path) return { ok: false, error: 'The active project changed.' }
       const state = getOrchestratorCoordinator().startRun({
         chatId,
         cwd: project.path,
@@ -975,6 +999,7 @@ export function registerIpc(): void {
         ...(validatedConfig ? { orchestratorConfig: validatedConfig } : {}),
         ...(validatedWorkerConfig ? { workerDefaultConfig: validatedWorkerConfig } : {}),
         requireApproval: input['requireApproval'] === true,
+        acceptanceProfile,
         defaultVerificationCommands
       })
       return { ok: true, state }
@@ -988,7 +1013,7 @@ export function registerIpc(): void {
 
   handleMain(
     IpcChannel.OrchestrationApprove,
-    (_event, runId: unknown, rawOverridesOrOpts?: unknown) => {
+    async (_event, runId: unknown, rawOverridesOrOpts?: unknown) => {
       const owned = getOwnedOrchestrationRun(runId)
       if (!owned.ok) {
         return { ok: false, error: owned.error }
@@ -1032,6 +1057,16 @@ export function registerIpc(): void {
         }
       }
 
+      const run = getOrchestratorCoordinator().getRun(owned.runId)
+      if (run?.acceptanceProfile) {
+        try {
+          await checkVerificationProfile(run.cwd, run.acceptanceProfile)
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : 'Review the verification profile.' }
+        }
+        const current = getOwnedOrchestrationRun(runId)
+        if (!current.ok) return { ok: false, error: current.error }
+      }
       return getOrchestratorCoordinator().approveRunChecked(owned.runId, opts)
     }
   )
@@ -1052,6 +1087,16 @@ export function registerIpc(): void {
     const owned = getOwnedOrchestrationRun(runId)
     if (!owned.ok) return null
     return getOrchestratorCoordinator().resumeRun(owned.runId)
+  })
+
+  handleMain(IpcChannel.OrchestrationPause, async (_event, runId: unknown) => {
+    const owned = getOwnedOrchestrationRun(runId)
+    if (!owned.ok) return { ok: false, error: owned.error }
+    try {
+      return { ok: await getOrchestratorCoordinator().pauseRun(owned.runId, 4000) }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Could not pause the mission.' }
+    }
   })
 
   handleMain(IpcChannel.OrchestrationCancel, async (_event, runId: unknown) => {

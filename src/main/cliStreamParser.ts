@@ -120,6 +120,10 @@ export interface CliStreamState {
   pendingCodexToolIds: string[]
   agyStepUsages: Map<string, CliUsageStats>
   agySawResultUsage: boolean
+  agyResultStatus?: string
+  agyTerminalText?: string
+  agyFailedTools: Set<string>
+  agyDeniedTools: Set<string>
 }
 
 const SECRET_PATTERNS: RegExp[] = [
@@ -383,7 +387,9 @@ export function createCliStreamState(provider: CliStreamProvider): CliStreamStat
     activeTools: new Map(),
     pendingCodexToolIds: [],
     agyStepUsages: new Map(),
-    agySawResultUsage: false
+    agySawResultUsage: false,
+    agyFailedTools: new Set(),
+    agyDeniedTools: new Set()
   }
 }
 
@@ -392,6 +398,8 @@ function emitUsage(usage: CliUsageStats, cb: CliStreamCallbacks): void {
   cb.onActivity?.({
     type: 'usage',
     usage: {
+      ...(usage.reportedInputTokens !== undefined ? { reportedInputTokens: usage.reportedInputTokens } : {}),
+      ...(usage.cacheReadTokens !== undefined ? { cacheReadTokens: usage.cacheReadTokens } : {}),
       ...(usage.inputTokens !== undefined ? { inputTokens: usage.inputTokens } : {}),
       ...(usage.cachedInputTokens !== undefined
         ? { cachedInputTokens: usage.cachedInputTokens }
@@ -402,45 +410,14 @@ function emitUsage(usage: CliUsageStats, cb: CliStreamCallbacks): void {
 }
 
 function sumAgyStepUsages(steps: Map<string, CliUsageStats>): CliUsageStats | undefined {
-  let inputTokens = 0
-  let cachedInputTokens = 0
-  let outputTokens = 0
-  let totalTokens = 0
-  let hasInput = false
-  let hasCached = false
-  let hasOutput = false
-  let hasTotal = false
-
-  for (const u of steps.values()) {
-    if (u.inputTokens !== undefined) {
-      inputTokens += u.inputTokens
-      hasInput = true
-    }
-    if (u.cachedInputTokens !== undefined) {
-      cachedInputTokens += u.cachedInputTokens
-      hasCached = true
-    }
-    if (u.outputTokens !== undefined) {
-      outputTokens += u.outputTokens
-      hasOutput = true
-    }
-    if (u.totalTokens !== undefined) {
-      totalTokens += u.totalTokens
-      hasTotal = true
+  const totals: CliUsageStats = {}
+  for (const usage of steps.values()) {
+    for (const key of ['reportedInputTokens', 'cacheReadTokens', 'outputTokens', 'totalTokens'] as const) {
+      const value = usage[key]
+      if (value !== undefined) totals[key] = (totals[key] ?? 0) + value
     }
   }
-
-  if (!hasInput && !hasCached && !hasOutput && !hasTotal) return undefined
-  return {
-    ...(hasInput ? { inputTokens } : {}),
-    ...(hasCached ? { cachedInputTokens } : {}),
-    ...(hasOutput ? { outputTokens } : {}),
-    ...(hasTotal
-      ? { totalTokens }
-      : hasInput && hasOutput
-        ? { totalTokens: inputTokens + outputTokens }
-        : {})
-  }
+  return Object.keys(totals).length > 0 ? totals : undefined
 }
 
 function extractCodexItemId(item: Record<string, unknown>): string {
@@ -635,7 +612,7 @@ function processAgyEvent(
     const stepType = typeof step.step_type === 'string' ? step.step_type : ''
     const stepState = typeof step.state === 'string' ? step.state : ''
     const stepIdx = typeof step.step_index === 'number' ? String(step.step_index) : '0'
-    const stepUsage = extractCliUsage(step)
+    const stepUsage = extractCliUsage(step, 'agy')
     if (stepUsage) {
       state.agyStepUsages.set(stepIdx, stepUsage)
       if (!state.agySawResultUsage) {
@@ -705,8 +682,10 @@ function processAgyEvent(
           truncated: shown.truncated,
           label: lbl
         })
-      } else if (stepState === 'DONE' || stepState === 'ERROR' || stepState === 'FAILED') {
+      } else if (['DONE', 'ERROR', 'FAILED', 'DENIED', 'REJECTED'].includes(stepState)) {
         const endState = stepState === 'DONE' ? 'done' : 'failed'
+        if (stepState === 'DENIED' || stepState === 'REJECTED') state.agyDeniedTools.add(toolId)
+        else if (endState === 'failed') state.agyFailedTools.add(toolId)
         const active = state.activeTools.get(toolId) ?? (readInfo ? { tool: readInfo.readTool, paths: readInfo.paths } : undefined)
         state.activeTools.delete(toolId)
         if (active && active.paths.length > 0 && (active.tool === 'Read' || active.tool === 'Grep' || active.tool === 'Glob')) {
@@ -720,21 +699,28 @@ function processAgyEvent(
   }
   if (evName === 'result' && typeof event.result === 'object' && event.result !== null) {
     const res = event.result as Record<string, unknown>
-    const resUsage = extractCliUsage(res)
+    state.agyResultStatus = typeof res.status === 'string' && /^[A-Z_]{1,40}$/.test(res.status)
+      ? res.status
+      : 'UNKNOWN'
+    const resUsage = extractCliUsage(res, 'agy')
     if (resUsage) {
       state.agySawResultUsage = true
       state.usage = resUsage
       emitUsage(resUsage, cb)
     }
-    if (res.status === 'ERROR' || res.status === 'FAILED') {
+    if (['ERROR', 'FAILED', 'CANCELLED', 'DENIED'].includes(state.agyResultStatus)) {
       state.errorMessage =
         typeof res.error === 'string' ? res.error : 'Gemini (agy) reported an error.'
-    } else if (typeof res.response === 'string' && res.response !== '') {
-      // Canonical final response from result.response, even when streaming deltas arrived.
-      state.finalResponseText = res.response
-      if (!state.sawDelta) {
-        state.replyText += res.response
-        cb.onTextDelta?.(res.response)
+    } else {
+      state.agyTerminalText = typeof res.response === 'string'
+        ? res.response
+        : res.response !== null && typeof res.response === 'object'
+          ? JSON.stringify(res.response)
+          : ''
+      state.finalResponseText = state.agyTerminalText
+      if (!state.sawDelta && state.agyTerminalText) {
+        state.replyText += state.agyTerminalText
+        cb.onTextDelta?.(state.agyTerminalText)
         cb.onReplyText?.(state.replyText)
       }
     }
@@ -1025,7 +1011,19 @@ export function finalizeCliTurnOutcome(params: {
   return {
     ok: true,
     replyText: state.replyText,
-    finalResponseText: state.finalResponseText,
+    finalResponseText: state.provider === 'agy' ? state.agyTerminalText ?? '' : state.finalResponseText,
+    ...(state.provider === 'agy' ? {
+      diagnostic: sanitizeCliDiagnostic({
+        operation: 'cli_turn',
+        provider: 'agy',
+        cliVersion,
+        role,
+        cwd,
+        exitCode,
+        stage: 'exit',
+        detail: `Antigravity result ${state.agyResultStatus ?? 'missing'}, ${Buffer.byteLength(state.agyTerminalText ?? '')} final bytes, ${state.agyDeniedTools.size} denied and ${state.agyFailedTools.size} failed tools.`
+      })
+    } : {}),
     ...commonExtras
   }
 }

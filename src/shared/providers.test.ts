@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseAgyModelsOutput, type ModelLists } from './models.ts'
+import { CODEX_AUTO, parseAgyModelsOutput, type ModelLists } from './models.ts'
 import {
   PROVIDERS,
   agentModelGroups,
@@ -241,10 +241,11 @@ test("provider choice: a Claude chat keeps AUTO and step 10 rules, and drops ano
   assert.equal(moved.notices[0], 'This chat runs on Claude. Using AUTO.')
 })
 
-test('provider choice: with no model list the built-in Codex and Gemini rows stand in', () => {
-  const codex = resolveProviderChoice({ model: 'codex:o4-mini', effort: 'medium' }, null, 'codex')
-  assert.deepEqual(codex.choice, { model: 'codex:o4-mini', effort: 'medium' })
-  assert.deepEqual(codex.notices, [])
+test('provider choice: absent Codex models fall back to the installed CLI default', () => {
+  const codex = resolveProviderChoice({ model: 'codex:gpt-5.3-codex', effort: 'medium' }, null, 'codex')
+  assert.deepEqual(codex.choice, { model: CODEX_AUTO, effort: 'medium' })
+  assert.match(codex.notices[0] ?? '', /Codex \(CLI default\)/)
+  assert.equal(PROVIDERS.codex.fallbackModel, CODEX_AUTO)
   assert.ok(providerModels(null, 'gemini').length > 0)
   assert.deepEqual(providerModels(null, 'claude'), [])
 })

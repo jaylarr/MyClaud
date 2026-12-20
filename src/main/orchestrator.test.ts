@@ -69,6 +69,89 @@ function canonicalIdentity(p: string): string {
   return process.platform === 'win32' ? p.toLowerCase() : p
 }
 
+test('durable reservation gates dispatch and pause resumes above legacy Inbox ordinals', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'mya-reservation-'))
+  try {
+    await writeFile(join(cwd, 'note.md'), 'Checked note.\n')
+    const checkpointStore = createOrchestrationStore(join(cwd, 'runs.json'))
+    const task: OrchestrationTaskSpec = {
+      id: 'audit', title: 'Audit', objective: 'Read note.md', role: 'research_readonly',
+      dependsOn: [], ownedPaths: ['note.md'], acceptanceCriteria: [],
+      target: { provider: 'codex', accountId: 'codex' }
+    }
+    const plan: OrchestrationPlan = {
+      id: 'reservation', goal: 'Review a note', mode: 'delegated', reason: '',
+      invariants: [], tasks: [task], verificationCommands: [], budgets: DEFAULT_ORCHESTRATION_BUDGETS
+    }
+    const deps = {
+      pool: new ExecutionPool(1),
+      listAccounts: async () => [acct('codex', 'codex', 'Codex')],
+      getInboxAttemptFloor: async () => 5
+    }
+    let starts = 0
+    const noDisk = createOrchestratorCoordinator({
+      ...deps,
+      checkpointStore: {
+        ...checkpointStore,
+        async saveRun(state) {
+          if (state.attemptHistory?.audit?.some((phase) => phase.reservedAt)) throw new Error('Write denied')
+          await checkpointStore.saveRun(state)
+        }
+      },
+      onTaskLifecycle() { starts += 1 },
+      async runWorker() { throw new Error('Worker started before checkpoint acknowledgement') }
+    })
+    noDisk.startRun({ chatId: 'qa', cwd, goal: plan.goal, plan })
+    const rejected = await noDisk.waitForRun(plan.id)
+    assert.equal(rejected?.status, 'failed')
+    assert.match(rejected?.error ?? '', /Could not save the mission checkpoint/)
+    assert.equal(starts, 0)
+
+    const entered = createDeferred<void>()
+    const notifications: string[] = []
+    const coordinator = createOrchestratorCoordinator({
+      ...deps, checkpointStore,
+      onTaskLifecycle(event) {
+        assert.equal(event.cwd, cwd)
+        notifications.push(`${event.attemptId}:${event.phase}:${event.result?.status ?? ''}`)
+      },
+      async runWorker({ signal }) {
+        entered.resolve()
+        if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+        return { ok: false, aborted: true, cleanupConfirmed: true, outputText: '' }
+      }
+    })
+    coordinator.startRun({ chatId: 'qa', cwd, goal: plan.goal, plan: { ...plan, id: 'paused' } })
+    await entered.promise
+    assert.equal(await coordinator.pauseRun('paused'), true)
+    const paused = await checkpointStore.getRun('paused')
+    assert.equal(paused?.status, 'paused')
+    assert.equal(paused?.taskStatuses.audit, 'pending')
+    assert.equal(paused?.attemptHistory?.audit?.[0]?.attemptId, 'a6')
+
+    const reopened = createOrchestratorCoordinator({
+      ...deps, checkpointStore,
+      onTaskLifecycle(event) {
+        notifications.push(`${event.attemptId}:${event.phase}:${event.result?.status ?? ''}`)
+      },
+      async runWorker() {
+        return { ok: true, outputText: JSON.stringify({
+          status: 'completed', summary: 'Checked note.md', changedFiles: [], verificationEvidence: [],
+          blockers: [], handoffNotes: '',
+          auditEvidence: { inspectedPaths: ['note.md'], basis: 'Read the note', findings: [] }
+        }) }
+      }
+    })
+    await reopened.initFromStore()
+    await reopened.resumeRun('paused')
+    const finished = await reopened.waitForRun('paused')
+    assert.equal(finished?.status, 'completed')
+    assert.deepEqual(notifications, ['a6:start:', 'a6:end:cancelled', 'a7:start:', 'a7:end:completed'])
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
 test('OrchestratorCoordinator runs cross-provider parallel waves and host verificationChecks', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'mya-orch-'))
   const stagingRoot = await mkdtemp(join(tmpdir(), 'mya-orch-stage-'))
@@ -1937,7 +2020,13 @@ test('S3: interruption drill across lifecycle points and double reopen preserves
     assert.equal(resumedDone?.status, 'paused')
     assert.equal(resumedDone?.delivery?.nextAction, 'review_staged_changes')
     assert.equal(inboxEndEvents.filter((e) => e.taskId === 'w1').length, 1)
-    assert.equal(inboxEndEvents.filter((e) => e.taskId === 'w2').length, 1)
+    assert.deepEqual(inboxEndEvents.filter((e) => e.taskId === 'w2'), [
+      { taskId: 'w2', attemptId: 'a1', status: 'cancelled' },
+      { taskId: 'w2', attemptId: 'a2', status: 'completed' }
+    ])
+    assert.deepEqual(resumedDone?.attemptHistory?.['w2']?.map((attempt) => [attempt.attemptId, attempt.outcome]), [
+      ['a1', 'cancelled'], ['a2', 'completed']
+    ])
 
     // Reject resume on terminal cancelled/completed runs
     await coordReopen2.discardStagedRun('s3-drill-2')

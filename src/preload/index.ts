@@ -264,9 +264,11 @@ const api: MyaApi = {
   },
   orchestration: {
     start: (input) => ipcRenderer.invoke(IpcChannel.OrchestrationStart, input),
+    selectVerificationProfile: () => ipcRenderer.invoke(IpcChannel.OrchestrationSelectVerificationProfile),
     approve: (runId, taskOverridesOrOpts) =>
       ipcRenderer.invoke(IpcChannel.OrchestrationApprove, runId, taskOverridesOrOpts),
     resume: (runId) => ipcRenderer.invoke(IpcChannel.OrchestrationResume, runId),
+    pause: (runId) => ipcRenderer.invoke(IpcChannel.OrchestrationPause, runId),
     cancel: (runId) => ipcRenderer.invoke(IpcChannel.OrchestrationCancel, runId),
     promoteStaged: (runId) => ipcRenderer.invoke(IpcChannel.OrchestrationPromoteStaged, runId),
     discardStaged: (runId) => ipcRenderer.invoke(IpcChannel.OrchestrationDiscardStaged, runId),

@@ -174,9 +174,8 @@ test('Agy stream aggregates step_update usage across steps and prefers result.re
 
   // Before result arrives, usage aggregates step 0 + step 1 (updating step 1 in place, not overwriting step 0)
   assert.deepEqual(state.usage, {
-    inputTokens: 130,
-    outputTokens: 35,
-    totalTokens: 165
+    reportedInputTokens: 130,
+    outputTokens: 35
   })
 
   processCliStreamEvent(
@@ -198,7 +197,7 @@ test('Agy stream aggregates step_update usage across steps and prefers result.re
       result: {
         status: 'SUCCESS',
         response: 'Canonical final response from result',
-        usage: { input_tokens: 200, cached_input_tokens: 50, output_tokens: 60 }
+        usage: { input_tokens: 5_068, cached_input_tokens: 32_406, output_tokens: 0 }
       }
     },
     state
@@ -209,11 +208,33 @@ test('Agy stream aggregates step_update usage across steps and prefers result.re
   assert.match(state.replyText, /Working on it/)
   assert.deepEqual(state.toolReads, [{ tool: 'Grep', paths: ['src/currency.ts'], ok: true }])
   assert.deepEqual(state.usage, {
-    inputTokens: 200,
-    cachedInputTokens: 50,
-    outputTokens: 60,
-    totalTokens: 260
+    reportedInputTokens: 5_068,
+    cacheReadTokens: 32_406,
+    outputTokens: 0
   })
+})
+
+test('Antigravity empty success keeps progress out of the canonical final result', () => {
+  const state = createCliStreamState('agy')
+  processCliStreamEvent({
+    event: 'step_update',
+    step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: '{"status":"completed"}' }
+  }, state)
+  processCliStreamEvent({
+    event: 'step_update',
+    step_update: { step_type: 'tool', step_index: 2, state: 'DENIED' }
+  }, state)
+  processCliStreamEvent({
+    event: 'result',
+    result: { status: 'SUCCESS', response: '', usage: { output_tokens: 0 } }
+  }, state)
+  const outcome = finalizeCliTurnOutcome({
+    state, exitCode: 0, stderrText: '', aborted: false, notFoundMessage: '', notSignedInPrefix: ''
+  })
+  assert.equal(outcome.ok, true)
+  assert.equal(outcome.finalResponseText, '')
+  assert.equal(outcome.usage?.outputTokens, 0)
+  assert.match(outcome.diagnostic?.detail ?? '', /SUCCESS, 0 final bytes, 1 denied/)
 })
 
 test('Gemini stream isolates post-tool finalResponseText and records failed vs ok toolReads', () => {
@@ -424,7 +445,7 @@ test('runJsonlCliProcess handles pre-spawn abort, mid-run abort cleanup, and non
       assert.equal(midRes.aborted, true)
       assert.equal(midRes.cleanupConfirmed, true)
       assert.equal(midRes.error.code, 'aborted')
-      assert.deepEqual(midRes.usage, { inputTokens: 40, outputTokens: 5, totalTokens: 45 })
+      assert.deepEqual(midRes.usage, { reportedInputTokens: 40, outputTokens: 5 })
     }
 
     // 3. Non-zero exit with partial output fails cleanly

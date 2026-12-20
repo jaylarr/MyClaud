@@ -30,11 +30,12 @@ import {
 import {
   runVerificationChecks,
   validateReadOnlyEvidence,
-  type AcceptanceCheckSpec,
+  type AcceptanceCheckSpec as VerificationAcceptanceCheckSpec,
   type ToolReadRecord
 } from './verificationGate.ts'
 
 const execFileAsync = promisify(execFile)
+type AcceptanceCheckSpec = Extract<VerificationAcceptanceCheckSpec, { command: string }>
 
 export type BenchmarkExecutionMode = 'deterministic_scheduling' | 'live_comparison'
 export type BenchmarkTrialOrder = 'single_first' | 'orchestrated_first'
@@ -76,6 +77,8 @@ export interface CanonicalScenarioOptions {
 export interface BenchmarkTokenMetrics {
   inputTokens: number
   cachedInputTokens: number
+  reportedInputTokens?: number
+  cacheReadTokens?: number
   outputTokens: number
   totalTokens: number
   costUsd?: number
@@ -395,20 +398,20 @@ function addTokenUsage(acc: BenchmarkTokenMetrics, usage?: TokenUsageSummary): v
   // cachedInputTokens is strictly a subset of inputTokens — NEVER add to inputTokens or totalTokens.
   acc.cachedInputTokens += cached
   acc.outputTokens += out
-  acc.totalTokens = acc.inputTokens + acc.outputTokens
+  if (usage.reportedInputTokens !== undefined) {
+    acc.reportedInputTokens = (acc.reportedInputTokens ?? 0) + usage.reportedInputTokens
+  }
+  if (usage.cacheReadTokens !== undefined) {
+    acc.cacheReadTokens = (acc.cacheReadTokens ?? 0) + usage.cacheReadTokens
+  }
+  if (usage.reportedInputTokens === undefined && usage.cacheReadTokens === undefined) acc.totalTokens += inp + out
   if (typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd >= 0) {
     acc.costUsd = (acc.costUsd ?? 0) + usage.costUsd
   }
 }
 
 function cloneTokenMetrics(src: BenchmarkTokenMetrics): BenchmarkTokenMetrics {
-  return {
-    inputTokens: src.inputTokens,
-    cachedInputTokens: src.cachedInputTokens,
-    outputTokens: src.outputTokens,
-    totalTokens: src.totalTokens,
-    ...(src.costUsd !== undefined ? { costUsd: src.costUsd } : {})
-  }
+  return { ...src }
 }
 
 function isQuotaLikeError(resp: {
@@ -1096,6 +1099,7 @@ async function runOrchestratedArm(params: {
     }
 
     const attempts: BenchmarkAttemptPhaseMetrics[] = []
+    for (const probe of finalState?.capabilityChecks ?? []) addTokenUsage(tokens, probe.usage)
     let retries = 0
     let conflictsDetected = 0
     let quotaEventsFromResults = 0

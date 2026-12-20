@@ -1,4 +1,4 @@
-import { app, session, shell, BrowserWindow } from 'electron'
+import { app, dialog, session, shell, BrowserWindow } from 'electron'
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { IpcChannel } from '../shared/ipc'
@@ -67,11 +67,29 @@ function createWindow(): BrowserWindow {
   // The title bar redraws when the window is maximized, restored, focused, or blurred.
   watchWindow(mainWindow)
 
-  mainWindow.on('ready-to-show', () => {
-    mainWindow.show()
+  let preloadFailed = false
+  mainWindow.webContents.on('preload-error', (_, __, error) => {
+    if (preloadFailed) return
+    preloadFailed = true
+    const detail = error.message.replace(/[\r\n]+/g, ' ').slice(0, 300)
+    console.error(`[startup] Mya ${app.getVersion()} main preload failed: ${detail}`)
+    dialog.showErrorBox(
+      'Mya could not start',
+      'The desktop bridge failed to load. See the startup log for details.'
+    )
+    app.quit()
   })
 
-  // Keep background runs alive across window reloads/closes; app before-quit stops all runs.
+  mainWindow.on('ready-to-show', () => {
+    if (!preloadFailed) mainWindow.show()
+  })
+
+  // Reloads preserve execution. Orderly app exit pauses in-progress missions.
+  mainWindow.on('close', (event) => {
+    if (process.platform === 'darwin' || shutdownComplete) return
+    event.preventDefault()
+    beginShutdown()
+  })
   mainWindow.on('closed', () => {
     closePopups()
   })
@@ -195,31 +213,29 @@ app.whenReady().then(async () => {
 let shuttingDown = false
 let shutdownComplete = false
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms)
-    t.unref?.()
+function beginShutdown(): void {
+  if (shuttingDown) return
+  shuttingDown = true
+  let deadline: ReturnType<typeof setTimeout> | undefined
+  void Promise.race([
+    Promise.allSettled([
+      Promise.resolve().then(() => closePopups()),
+      Promise.resolve().then(() => stopRun()),
+      Promise.resolve().then(() => getOrchestratorCoordinator().pauseAllActive(4000)),
+      Promise.resolve().then(() => flushUsage(2500))
+    ]),
+    new Promise<void>((done) => { deadline = setTimeout(done, 5000) })
+  ]).finally(() => {
+    if (deadline !== undefined) clearTimeout(deadline)
+    shutdownComplete = true
+    app.exit(0)
   })
 }
 
 app.on('before-quit', (event) => {
   if (shutdownComplete) return
   event.preventDefault()
-  if (shuttingDown) return
-  shuttingDown = true
-  closePopups()
-  stopRun()
-  void Promise.race([
-    Promise.allSettled([
-      getOrchestratorCoordinator().cancelAllActive(4000),
-      getOrchestratorCoordinator().flushCheckpoints(),
-      flushUsage(2500)
-    ]),
-    delay(5000)
-  ]).finally(() => {
-    shutdownComplete = true
-    app.exit(0)
-  })
+  beginShutdown()
 })
 
 app.on('window-all-closed', () => {

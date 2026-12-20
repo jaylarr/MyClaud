@@ -10,6 +10,7 @@ import {
   EXTRA_MODELS,
   EFFORT_LEVELS,
   LEVEL_LABELS,
+  defaultModelFor,
   isEffortLevel,
   modelValueLabel,
   providerOf,
@@ -83,7 +84,7 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     label: 'CODEX',
     name: PROVIDER_NAMES.codex,
     glyph: PROVIDER_GLYPHS.codex,
-    fallbackModel: 'codex:gpt-5.3-codex',
+    fallbackModel: defaultModelFor('codex'),
     summary: CLI_SUMMARY,
     missing: 'Usage, images, mascot voice, old messages after a restart.',
     capabilities: {

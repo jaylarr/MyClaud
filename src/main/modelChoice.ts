@@ -99,7 +99,7 @@ export async function saveChoice(cwd: string, raw: unknown): Promise<ModelChoice
     if (!modelFitsChat(raw.model, chat.provider)) {
       return { ok: false, error: { message: lockMessage(chat.provider, raw.model) } }
     }
-    const loaded = await getModels(cwd)
+    const loaded = await getModels(cwd, chat.accountId)
     const lists = loaded.ok ? loaded.lists : null
     const known =
       raw.model === AUTO ||

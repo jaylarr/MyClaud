@@ -8,6 +8,7 @@ export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export const EFFORT_LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max']
 
 export const AUTO = 'auto'
+export const CODEX_AUTO = 'codex:auto'
 
 // What a chat saves. `model` is 'auto' or a value from the model list. `effort` is
 // 'auto' or one of the levels that model supports.
@@ -59,7 +60,7 @@ export function providerOf(model: string): ProviderId {
 // The model a chat of a provider starts on when nothing else says: AUTO for Claude, the
 // provider's default for the others.
 export function defaultModelFor(provider: ProviderId): string {
-  if (provider === 'codex') return 'codex:gpt-5.3-codex'
+  if (provider === 'codex') return CODEX_AUTO
   if (provider === 'gemini') return 'gemini:gemini-2.5-pro'
   return AUTO
 }
@@ -98,18 +99,11 @@ export function parseAgyModelsOutput(stdout: string): ModelOption[] {
 
 export const EXTRA_MODELS: readonly ModelOption[] = [
   {
-    value: 'codex:gpt-5.3-codex',
-    resolvedModel: 'gpt-5.3-codex',
-    name: 'Codex (Default)',
-    description: 'OpenAI Codex agent for autonomous coding and terminal tasks.',
+    value: CODEX_AUTO,
+    resolvedModel: null,
+    name: 'Codex (CLI default)',
+    description: 'Use the installed Codex CLI’s configured default model.',
     effortLevels: ['low', 'medium', 'high', 'xhigh']
-  },
-  {
-    value: 'codex:o4-mini',
-    resolvedModel: 'o4-mini',
-    name: 'Codex (o4-mini)',
-    description: 'Fast OpenAI reasoning model for quick edits and debugging.',
-    effortLevels: ['low', 'medium', 'high']
   },
   {
     value: 'gemini:gemini-2.5-pro',

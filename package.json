@@ -16,6 +16,7 @@
     "dev": "electron-vite dev",
     "icon": "node scripts/make-icon.mjs",
     "build": "npm run typecheck && electron-vite build",
+    "smoke:electron": "node scripts/smoke-electron.mjs",
     "postinstall": "install-electron && electron-builder install-app-deps",
     "build:unpack": "npm run build && electron-builder --dir",
     "build:win": "npm run build && electron-builder --win",

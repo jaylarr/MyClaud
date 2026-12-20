@@ -1046,3 +1046,10 @@
     animation: none;
   }
 }
+.orch__patch-preview {
+  max-height: 20rem;
+  max-width: 100%;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

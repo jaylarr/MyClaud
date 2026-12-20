@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -26,6 +26,7 @@ import {
   type OrchestrationPlan,
   type OrchestrationRunState,
   type OrchestrationTaskSpec,
+  type ProjectVerificationProfile,
   type RunDeliverySummary,
   type TaskResult,
   type TaskTargetOverride,
@@ -49,10 +50,12 @@ import {
   type TaskWorkspaceHandle
 } from './taskWorkspace.ts'
 import {
+  collectAuditFileSnippets,
   runVerificationChecks,
   validateReadOnlyEvidence,
   verifyIntegratedPatches,
   type AcceptanceCheckSpec,
+  type ProfileAcceptanceRunner,
   type StagedPatchFileOp,
   type WorkspaceSnapshot
 } from './verificationGate.ts'
@@ -74,6 +77,7 @@ export interface WorkerRunResponse {
   ok: boolean
   outputText: string
   finalResponseText?: string
+  finalResultIssue?: string
   toolReads?: Array<{ tool: string; paths: string[]; ok: boolean }>
   aborted?: boolean
   cleanupConfirmed?: boolean
@@ -116,6 +120,7 @@ export interface StartOrchestrationParams {
   requireApproval?: boolean
   defaultVerificationCommands?: string[]
   acceptanceChecks?: AcceptanceCheckSpec[]
+  acceptanceProfile?: ProjectVerificationProfile
   autoPromoteVerifiedEdits?: boolean
 }
 
@@ -124,6 +129,9 @@ export interface OrchestratorDeps {
   listAccounts: () => Promise<ProviderAccountRecord[]>
   markAccountRateLimited?: (accountId: string, resetAt: number, message?: string) => Promise<void>
   checkpointStore?: OrchestrationStore
+  runAcceptanceProfile?: ProfileAcceptanceRunner
+  validateAcceptanceProfile?: (cwd: string, profile: ProjectVerificationProfile) => Promise<void>
+  getInboxAttemptFloor?: (runId: string, taskId: string) => Promise<number>
   onTaskLifecycle?: (event: {
     phase: 'start' | 'end'
     runId: string
@@ -135,6 +143,7 @@ export interface OrchestratorDeps {
     task: OrchestrationTaskSpec
     accountId: string
     accountLabel: string
+    createdAt?: number
     result?: TaskResult
   }) => Promise<void> | void
   getAgentRoutings?: () => Promise<Record<string, AgentExecutionConfig>>
@@ -150,8 +159,10 @@ export interface OrchestratorDeps {
   emitState?: (state: OrchestrationRunState) => void
   stagingRoot?: string
   checkWorkerCapability?: (req: {
+    runId: string
     account: ProviderAccountRecord
     provider: ProviderId
+    modelId?: string | null
     role: OrchestrationTaskSpec['role']
     cwd: string
     signal: AbortSignal
@@ -160,6 +171,9 @@ export interface OrchestratorDeps {
     reason?: string
     enforcedIsolation?: boolean
     usage?: TokenUsageSummary
+    probeMs?: number
+    retryable?: boolean
+    cleanupConfirmed?: boolean
   }>
   now?: () => number
   nowMono?: () => number
@@ -170,6 +184,8 @@ interface StagedBundleFile {
   runId: string
   baselineHead: string
   files: StagedPatchFileOp[]
+  acceptanceProfile?: ProjectVerificationProfile
+  acceptanceChecks?: DeliveryEvidence['acceptanceChecks']
 }
 
 interface ActiveAttemptContext {
@@ -199,6 +215,13 @@ interface ActiveOrchestration {
   workerPromises: Set<Promise<unknown>>
   latestAttemptByTask: Map<string, number>
   cleanupUnconfirmed: boolean
+  stopPromise?: Promise<boolean>
+}
+
+class CheckpointWriteError extends Error {
+  constructor(cause: unknown) {
+    super('Could not save the mission checkpoint. Check storage access and available disk space.', { cause })
+  }
 }
 
 const NON_RETRYABLE_ERROR_CODES = new Set([
@@ -207,6 +230,7 @@ const NON_RETRYABLE_ERROR_CODES = new Set([
   'invalid_credentials',
   'scope_denied',
   'capability_unsupported',
+  'capability_retryable',
   'aborted'
 ])
 
@@ -314,7 +338,8 @@ function defaultTimeoutForRole(role: OrchestrationTaskSpec['role']): number {
 function isValidCommandAuthority(
   authority: CommandAuthority | undefined,
   plan: OrchestrationPlan,
-  cwd: string
+  cwd: string,
+  profile?: ProjectVerificationProfile
 ): { ok: true; authority: CommandAuthority } | { ok: false; reason: string } {
   if (!authority) {
     return { ok: false, reason: 'Missing command authority for run.' }
@@ -330,6 +355,11 @@ function isValidCommandAuthority(
   }
   if (authority.mode === 'reviewed_plan' && authority.approvedAt === undefined) {
     return { ok: false, reason: 'Reviewed plan has not been explicitly approved.' }
+  }
+  const bound = authority.acceptanceProfile
+  if (bound?.id !== profile?.id || bound?.revision !== profile?.revision || bound?.sha256 !== profile?.sha256 ||
+      (profile && authority.mode !== 'reviewed_plan')) {
+    return { ok: false, reason: 'Command authority does not match the selected verification profile.' }
   }
   return { ok: true, authority }
 }
@@ -439,6 +469,8 @@ export interface OrchestratorCoordinator {
   ): Promise<{ ok: boolean; state?: OrchestrationRunState; error?: string }>
   cancelRun(runId: string): boolean
   cancelRunAsync(runId: string, timeoutMs?: number): Promise<boolean>
+  pauseRun(runId: string, timeoutMs?: number): Promise<boolean>
+  pauseAllActive(timeoutMs?: number): Promise<void>
   cancelAllActive(timeoutMs?: number): Promise<void>
   flushCheckpoints(): Promise<void>
   getRun(runId: string): OrchestrationRunState | null
@@ -477,6 +509,14 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
     workerPromises: new Set(),
     latestAttemptByTask: new Map(),
     cleanupUnconfirmed: Boolean(state.cleanupRequiredReason),
+    ...(state.acceptanceProfile ? {
+      acceptanceChecks: [{
+        id: state.acceptanceProfile.id,
+        label: state.acceptanceProfile.label,
+        source: 'immutable_harness' as const,
+        profile: state.acceptanceProfile
+      }]
+    } : {}),
     ...extra
   })
 
@@ -513,21 +553,69 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
   const publish = (orch: ActiveOrchestration): void => {
     const snap = structuredClone(orch.state)
     deps.emitState?.(snap)
-    if (deps.checkpointStore) {
-      pendingCheckpoint = pendingCheckpoint
-        .then(() => deps.checkpointStore!.saveRun(snap))
-        .catch((err: unknown) => {
-          console.error(
-            '[orchestrator] Failed to save checkpoint:',
-            err instanceof Error ? err.message : err
-          )
-        })
-    }
+    deps.checkpointStore?.saveTelemetry(snap)
   }
 
   const publishAndFlush = async (orch: ActiveOrchestration): Promise<void> => {
-    publish(orch)
-    await pendingCheckpoint
+    const store = deps.checkpointStore
+    const snap = structuredClone(orch.state)
+    if (store) {
+      // Enqueue immediately so pending telemetry is discarded before it can overtake this snapshot.
+      const write = store.saveRun(snap)
+      pendingCheckpoint = Promise.allSettled([pendingCheckpoint, write]).then(() => {})
+      try {
+        await write
+      } catch (err) {
+        throw new CheckpointWriteError(err)
+      }
+    }
+    deps.emitState?.(structuredClone(orch.state))
+  }
+
+  const projectTerminalAttempt = async (
+    orch: ActiveOrchestration,
+    spec: OrchestrationTaskSpec,
+    timings: AttemptPhaseTimings,
+    result?: TaskResult
+  ): Promise<void> => {
+    const inbox = timings.inbox
+    if (!inbox?.result || timings.inboxProjectedAt !== undefined || !deps.onTaskLifecycle) return
+    const key = `${orch.state.id}::${spec.id}::${timings.attemptId}`
+    if (emittedEndEvents.has(key)) return
+    emittedEndEvents.add(key)
+    try {
+      await deps.onTaskLifecycle({
+        phase: 'end',
+        runId: orch.state.id,
+        attemptId: timings.attemptId,
+        attemptNumber: timings.attemptNumber,
+        provider: inbox.provider,
+        chatId: orch.state.chatId,
+        cwd: orch.state.cwd,
+        createdAt: inbox.startedAt,
+        task: spec,
+        accountId: inbox.accountId,
+        accountLabel: inbox.accountLabel,
+        result: result ?? {
+          ...inbox.result,
+          taskId: spec.id,
+          changedFiles: [],
+          verificationEvidence: [],
+          blockers: [],
+          handoffNotes: '',
+          durationMs: timings.executionMs ?? 0,
+          attemptId: timings.attemptId,
+          attemptNumber: timings.attemptNumber
+        }
+      })
+    } catch (err) {
+      console.error('[orchestrator] Inbox projection is pending:', err)
+      return
+    } finally {
+      emittedEndEvents.delete(key)
+    }
+    timings.inboxProjectedAt = now()
+    await publishAndFlush(orch)
   }
 
   const emitLifecycleEndOnce = async (
@@ -540,22 +628,25 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
     provider: ProviderId,
     result: TaskResult
   ): Promise<void> => {
-    const key = `${orch.state.id}::${spec.id}::${attemptId}`
-    if (emittedEndEvents.has(key)) return
-    emittedEndEvents.add(key)
-    await deps.onTaskLifecycle?.({
-      phase: 'end',
-      runId: orch.state.id,
-      attemptId,
-      attemptNumber,
+    const timings = orch.state.attemptHistory?.[spec.id]?.find((item) => item.attemptId === attemptId)
+    if (!timings || timings.inboxProjectedAt !== undefined) return
+    timings.outcome = result.status
+    timings.completedAt ??= now()
+    timings.inbox = {
       provider,
-      chatId: orch.state.chatId,
-      cwd: orch.state.cwd,
-      task: spec,
       accountId,
       accountLabel,
-      result
-    })
+      startedAt: timings.inbox?.startedAt ?? timings.spawnedAt ?? now(),
+      result: {
+        status: result.status,
+        accepted: result.accepted,
+        summary: result.summary.slice(0, 2_000),
+        parseReason: result.parseReason?.slice(0, 500)
+      }
+    }
+    if (result.attemptNumber === undefined) result.attemptNumber = attemptNumber
+    await publishAndFlush(orch)
+    await projectTerminalAttempt(orch, spec, timings, result)
   }
 
   const recordAttemptTimings = (
@@ -565,7 +656,10 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
   ): void => {
     orch.state.attemptHistory ??= {}
     orch.state.attemptHistory[taskId] ??= []
-    orch.state.attemptHistory[taskId]!.push({ ...timings })
+    const entries = orch.state.attemptHistory[taskId]!
+    const idx = entries.findIndex((entry) => entry.attemptId === timings.attemptId)
+    if (idx < 0) entries.push({ ...timings })
+    else Object.assign(entries[idx]!, timings)
   }
 
   const resolveTaskConfig = (
@@ -621,6 +715,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         patches: [],
         approvedCommands: [],
         acceptanceChecks: orch.acceptanceChecks,
+        runAcceptanceProfile: deps.runAcceptanceProfile,
         baselineCheckCache: orch.baselineCheckCache,
         signal: orch.abortController.signal
       })
@@ -645,12 +740,6 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       .map((depId) => orch.state.results[depId])
       .filter((r): r is TaskResult => isTaskAccepted(r))
     const acceptedDepIds = acceptedDepResults.map((r) => r.taskId)
-
-    const basePrompt = buildWorkerPrompt(spec, {
-      goal: orch.state.plan.goal,
-      invariants: orch.state.plan.invariants,
-      dependencyResults: acceptedDepResults
-    })
 
     const maxRepairAttempts = Math.min(1, spec.maxRetries ?? 1)
     const maxRateFailovers = 3
@@ -721,8 +810,10 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
 
       const attemptNumber =
         Math.max(
-          orch.state.attemptHistory?.[spec.id]?.length ?? 0,
-          orch.latestAttemptByTask.get(spec.id) ?? 0
+          ...(orch.state.attemptHistory?.[spec.id] ?? []).map((attempt) => attempt.attemptNumber),
+          orch.state.results[spec.id]?.attemptNumber ?? 0,
+          orch.latestAttemptByTask.get(spec.id) ?? 0,
+          await deps.getInboxAttemptFloor?.(orch.state.id, spec.id) ?? 0
         ) + 1
       orch.latestAttemptByTask.set(spec.id, attemptNumber)
       const attemptId = `a${attemptNumber}`
@@ -730,27 +821,46 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       const timings: AttemptPhaseTimings = {
         attemptNumber,
         attemptId,
+        reservedAt: now(),
         ...(orch.state.authority?.approvedAt !== undefined
           ? { approvedAt: orch.state.authority.approvedAt }
           : {})
       }
+      recordAttemptTimings(orch, spec.id, timings)
+      await publishAndFlush(orch)
 
       if (deps.checkWorkerCapability) {
         const cap = await deps.checkWorkerCapability({
+          runId: orch.state.id,
           account: routed.account,
           provider: routed.provider,
+          modelId: routed.modelId,
           role: spec.role,
           cwd: orch.state.cwd,
           signal: orch.abortController.signal
         })
         const capUsage = normalizeTokenUsage(cap.usage)
-        if (!cap.supported) {
+        if (cap.cleanupConfirmed === false) {
+          orch.cleanupUnconfirmed = true
+          orch.state.cleanupRequiredReason ??= 'The worker capability probe did not confirm process cleanup.'
+        }
+        if (cap.probeMs !== undefined || capUsage) {
+          orch.state.capabilityChecks ??= []
+          orch.state.capabilityChecks.push({
+            provider: routed.provider,
+            role: spec.role,
+            durationMs: cap.probeMs ?? 0,
+            supported: cap.supported,
+            ...(capUsage ? { usage: capUsage } : {})
+          })
+        }
+        if (!cap.supported || cap.cleanupConfirmed === false ||
+            (spec.role !== 'research_readonly' && cap.enforcedIsolation === false)) {
           const reason =
             cap.reason?.trim() ||
             `Selected worker (${routed.provider} / ${routed.account.label}) does not support role "${spec.role}".`
           timings.completedAt = now()
           timings.outcome = 'blocked'
-          if (capUsage) timings.usage = capUsage
           recordAttemptTimings(orch, spec.id, timings)
           const blockedRes: TaskResult = {
             taskId: spec.id,
@@ -768,9 +878,8 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
             attemptNumber,
             attemptId,
             timings: { ...timings },
-            parseReason: 'capability_unsupported',
-            accepted: false,
-            ...(capUsage ? { usage: capUsage } : {})
+            parseReason: cap.retryable ? 'capability_retryable' : 'capability_unsupported',
+            accepted: false
           }
           orch.state.results[spec.id] = blockedRes
           orch.state.taskStatuses[spec.id] = 'blocked'
@@ -785,6 +894,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       const workerAbort = new AbortController()
       const onParentAbort = (): void => workerAbort.abort()
       orch.abortController.signal.addEventListener('abort', onParentAbort, { once: true })
+      if (orch.abortController.signal.aborted) onParentAbort()
       const timer = setTimeout(() => workerAbort.abort(), timeoutMs)
       timer.unref?.()
 
@@ -803,6 +913,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
 
       let releaseLease: (() => void) | null = null
       let worktreeHandle: TaskWorkspaceHandle | null = null
+      let auditSandbox: string | null = null
       let shouldRetryLoop = false
       let returnResult: TaskResult | null = null
 
@@ -829,6 +940,14 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         releaseLease = leaseHandle.release
 
         let taskCwd = orch.state.cwd
+        const excerptAudit =
+          spec.role === 'research_readonly' && routed.account.connectionMethod === 'agy_keyring'
+        const fileSnippets = excerptAudit ? await collectAuditFileSnippets(taskCwd, spec) : undefined
+        if (excerptAudit) {
+          await mkdir(stagingRoot, { recursive: true })
+          auditSandbox = await mkdtemp(join(stagingRoot, 'agy-audit-'))
+          taskCwd = auditSandbox
+        }
         if (spec.role !== 'research_readonly') {
           worktreeHandle = await allocateTaskWorkspace({
             projectRoot: orch.state.cwd,
@@ -853,9 +972,16 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
           thoughts: '',
           recentTools: []
         }
-        publish(orch)
-
         attemptCtx.startStarted = true
+        timings.inbox = {
+          accountId: routed.account.id,
+          accountLabel: routed.account.label,
+          provider: routed.provider,
+          startedAt: now()
+        }
+        recordAttemptTimings(orch, spec.id, timings)
+        await publishAndFlush(orch)
+        workerAbort.signal.throwIfAborted()
         await deps.onTaskLifecycle?.({
           phase: 'start',
           runId: orch.state.id,
@@ -863,12 +989,20 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
           attemptNumber,
           provider: routed.provider,
           chatId: orch.state.chatId,
-          cwd: taskCwd,
+          cwd: orch.state.cwd,
+          createdAt: timings.inbox.startedAt,
           task: spec,
           accountId: routed.account.id,
           accountLabel: routed.account.label
         })
+        workerAbort.signal.throwIfAborted()
 
+        const basePrompt = buildWorkerPrompt(spec, {
+          goal: orch.state.plan.goal,
+          invariants: orch.state.plan.invariants,
+          dependencyResults: acceptedDepResults,
+          fileSnippets
+        })
         const prompt = repairDiagnostic
           ? `${basePrompt}\n\n## Previous Attempt Failure Diagnosis\n${repairDiagnostic}\nAddress the diagnosed failure directly.`
           : basePrompt
@@ -946,7 +1080,6 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
             orch.state.results[spec.id] = cancelRes
             orch.state.taskStatuses[spec.id] = 'cancelled'
           }
-          await publishAndFlush(orch)
           await emitLifecycleEndOnce(
             orch,
             spec,
@@ -1080,6 +1213,10 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
             attemptNumber,
             attemptId,
             accepted: false,
+            ...(fileSnippets ? { auditInputs: fileSnippets.map(({ path, endLine }) => ({ path, endLine })) } : {}),
+            ...(resp.finalResultIssue
+              ? { parseReason: resp.finalResultIssue, blockers: [resp.finalResultIssue] }
+              : {}),
             ...(normalizedUsage ? { usage: normalizedUsage } : {})
           }
 
@@ -1087,10 +1224,11 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
           if (finalRes.status === 'completed') {
             if (spec.role === 'research_readonly') {
               const validation = await validateReadOnlyEvidence({
-                cwd: taskCwd,
+                cwd: orch.state.cwd,
                 task: spec,
                 evidence: finalRes.auditEvidence,
                 toolReads: resp.toolReads,
+                suppliedSnippets: fileSnippets,
                 acceptedPredecessors: acceptedDepIds,
                 summary: finalRes.summary
               })
@@ -1183,8 +1321,6 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
           // Step 5: Persist durable TaskResult & AttemptPhaseTimings BEFORE lifecycle end & dependent release.
           orch.state.results[spec.id] = finalRes
           orch.state.taskStatuses[spec.id] = finalRes.status
-          await publishAndFlush(orch)
-
           // Step 6: Emit onTaskLifecycle end EXACTLY ONCE per (runId, taskId, attemptId).
           await emitLifecycleEndOnce(
             orch,
@@ -1199,6 +1335,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
           returnResult = finalRes
         }
       } catch (err) {
+        if (err instanceof CheckpointWriteError) throw err
         const msg = err instanceof Error ? err.message : String(err)
         const isCancelled =
           orch.abortController.signal.aborted ||
@@ -1237,7 +1374,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
           accepted: false
         }
 
-        if (attemptCtx.startStarted) {
+        if (attemptCtx.startStarted && timings.inbox) {
           await emitLifecycleEndOnce(
             orch,
             spec,
@@ -1267,6 +1404,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         if (worktreeHandle) {
           await discardTaskWorkspace(worktreeHandle).catch(() => {})
         }
+        if (auditSandbox) await rm(auditSandbox, { recursive: true, force: true }).catch(() => {})
         releaseLease?.()
       }
 
@@ -1462,6 +1600,12 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         await publishAndFlush(orch)
         return orch.state
       }
+      if (orch.state.baselineRevision && preflight.headSha !== orch.state.baselineRevision) {
+        orch.state.status = 'awaiting_approval'
+        orch.state.requiresReviewReason = 'Project HEAD changed after this mission was proposed. Start a new mission against the current revision.'
+        await publishAndFlush(orch)
+        return orch.state
+      }
       orch.state.baselineRevision ??= preflight.headSha
     }
 
@@ -1503,13 +1647,19 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       const wavePromises = runnable.map((spec) => {
         const p = executeTask(orch, spec, routings, fallbackProvider, runDeadlineMs)
         orch.workerPromises.add(p)
-        void p.finally(() => orch.workerPromises.delete(p))
+        void p.then(() => orch.workerPromises.delete(p), () => {
+          orch.workerPromises.delete(p)
+          orch.abortController.abort()
+        })
         return p
       })
-      await Promise.all(wavePromises)
+      const finished = await Promise.allSettled(wavePromises)
+      const failed = finished.find((result) => result.status === 'rejected')
+      if (failed) throw failed.reason
     }
 
     if (orch.abortController.signal.aborted || orch.state.cancelRequestedAt !== undefined) {
+      if (orch.state.pauseRequestedAt !== undefined && orch.state.cancelRequestedAt === undefined) return orch.state
       for (const task of orch.state.plan.tasks) {
         const existing = orch.state.results[task.id]
         if (!isTaskAccepted(existing) && existing?.status !== 'cancelled') {
@@ -1541,7 +1691,9 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
 
     // Revalidate CommandAuthority immediately before running host verification commands.
     const rawCommands = dedupeCommands(orch.state.plan.verificationCommands)
-    const authCheck = isValidCommandAuthority(orch.state.authority, orch.state.plan, orch.state.cwd)
+    const authCheck = isValidCommandAuthority(
+      orch.state.authority, orch.state.plan, orch.state.cwd, orch.state.acceptanceProfile
+    )
     const permitted: string[] = []
     const blockedChecks: VerificationCheckSummary[] = []
 
@@ -1606,15 +1758,18 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         runId: orch.state.id,
         patches: acceptedPatches,
         approvedCommands: useCustomRunChecks ? [] : permitted,
-        acceptanceChecks: orch.acceptanceChecks,
+        acceptanceChecks: authCheck.ok ? orch.acceptanceChecks : [],
+        runAcceptanceProfile: deps.runAcceptanceProfile,
         taskDependencyOrder: taskOrder,
         baselineCheckCache: orch.baselineCheckCache,
         signal: orch.abortController.signal
       })
+      if (orch.state.pauseRequestedAt !== undefined) return orch.state
 
       let commandReport = verifyRes.commandReport
       if (useCustomRunChecks && permitted.length > 0) {
         commandReport = await runChecks(orch.state.cwd, permitted, orch.abortController.signal)
+        if (orch.state.pauseRequestedAt !== undefined) return orch.state
       }
 
       const combinedChecks = [...commandReport.checks, ...blockedChecks]
@@ -1651,7 +1806,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       }
 
       if (anyTaskFailed || !commandsPassed || effectiveEvidence.verdict === 'not_delivered') {
-        const blockedCap = resultsArr.find((r) => r.parseReason === 'capability_unsupported')
+        const blockedCap = resultsArr.find((r) => r.parseReason?.startsWith('capability_'))
         const blockedQuota = resultsArr.find(
           (r) => r.parseReason === 'quota_exhausted' || r.parseReason === 'rate_limit'
         )
@@ -1659,7 +1814,9 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         const blockingTaskSpec = failedTask
           ? orch.state.plan.tasks.find((t) => t.id === failedTask.taskId)
           : undefined
-        const nextAction: RunDeliverySummary['nextAction'] = blockedCap
+        const nextAction: RunDeliverySummary['nextAction'] = blockedCap?.parseReason === 'capability_retryable'
+          ? 'retry_capability_check'
+          : blockedCap
           ? 'choose_capable_worker'
           : blockedQuota
             ? 'retry_after_quota'
@@ -1667,6 +1824,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         const blockingReason =
           blockedCap?.summary ??
           blockedQuota?.summary ??
+          (failedTask?.status === 'unverified' ? failedTask.parseReason : undefined) ??
           effectiveEvidence.reason ??
           failedTask?.summary ??
           'Delivery verification failed.'
@@ -1716,17 +1874,22 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       const bundle: StagedBundleFile = {
         runId: orch.state.id,
         baselineHead: orch.state.baselineRevision!,
-        files: verifyRes.mergedFiles
+        files: verifyRes.mergedFiles,
+        acceptanceProfile: orch.state.acceptanceProfile,
+        acceptanceChecks: effectiveEvidence.acceptanceChecks
       }
-      await writeFile(patchBundlePath, JSON.stringify(bundle), 'utf8')
+      const payload = JSON.stringify(bundle)
+      await writeFile(patchBundlePath, payload, 'utf8')
       orch.state.stagedPromotion = {
         patchBundlePath,
         journalPath,
-        changedPaths: verifyRes.mergedFiles.map((f) => f.relPath)
+        changedPaths: verifyRes.mergedFiles.map((f) => f.relPath),
+        bundleDigest: createHash('sha256').update(payload).digest('hex'),
+        diffPreview: verifyRes.diffPreview
       }
 
       const shouldAutoPromote =
-        effectiveEvidence.verdict === 'staged_pending_promotion' &&
+        !orch.state.acceptanceProfile && effectiveEvidence.verdict === 'staged_pending_promotion' &&
         (orch.autoPromoteVerifiedEdits === true ||
           (orch.autoPromoteVerifiedEdits !== false && !orch.requireApproval))
 
@@ -1797,6 +1960,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         permitted.length > 0
           ? await runChecks(orch.state.cwd, permitted, orch.abortController.signal)
           : { passed: true, checks: [] }
+      if (orch.state.pauseRequestedAt !== undefined) return orch.state
       combinedChecks = [...report.checks, ...blockedChecks]
       commandsPassed = report.passed && blockedChecks.length === 0
       orch.state.verification = {
@@ -1810,7 +1974,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
     const commandTotalCount = combinedChecks.length
 
     if (anyTaskFailed || !commandsPassed) {
-      const blockedCap = resultsArr.find((r) => r.parseReason === 'capability_unsupported')
+      const blockedCap = resultsArr.find((r) => r.parseReason?.startsWith('capability_'))
       const blockedQuota = resultsArr.find(
         (r) => r.parseReason === 'quota_exhausted' || r.parseReason === 'rate_limit'
       )
@@ -1827,7 +1991,9 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         headline: !commandsPassed
           ? 'Verification commands failed or were blocked.'
           : 'Read-only mission did not complete cleanly.',
-        nextAction: blockedCap
+        nextAction: blockedCap?.parseReason === 'capability_retryable'
+          ? 'retry_capability_check'
+          : blockedCap
           ? 'choose_capable_worker'
           : blockedQuota
             ? 'retry_after_quota'
@@ -1836,6 +2002,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         blockingReason:
           blockedCap?.summary ??
           blockedQuota?.summary ??
+          (failedTask?.status === 'unverified' ? failedTask.parseReason : undefined) ??
           failedTask?.summary ??
           'Verification failed.'
       }
@@ -1871,6 +2038,8 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
     const onRunAbort = (): void => clearTimeout(runTimer)
     orch.abortController.signal.addEventListener('abort', onRunAbort, { once: true })
     try {
+      await publishAndFlush(orch)
+      orch.abortController.signal.throwIfAborted()
       if (!params.plan) {
         if (!deps.runPlanner) {
           throw new Error('No plan or runPlanner provided to orchestrator.')
@@ -1978,6 +2147,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       }
 
       if (orch.abortController.signal.aborted || orch.state.cancelRequestedAt !== undefined) {
+        if (orch.state.pauseRequestedAt !== undefined && orch.state.cancelRequestedAt === undefined) return orch.state
         orch.state.status = 'cancelled'
         orch.state.endedAt ??= now()
         await publishAndFlush(orch)
@@ -2006,6 +2176,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
             orch.state.requiresReviewReason =
               'Planner returned direct mode for an explicit edit/delegation goal; review or switch mode before proceeding.'
             orch.state.status = 'awaiting_approval'
+            orch.state.reviewRequestedAt = now()
             const approvalPromise = new Promise<boolean>((resolvePromise) => {
               orch.approvalResolver = resolvePromise
             })
@@ -2053,6 +2224,11 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       if (!checked.ok) {
         throw new Error(`Invalid orchestration plan: ${checked.errors.join(' ')}`)
       }
+      if (params.requireApproval && hasMutatingTasks(orch.state.plan) && !orch.state.baselineRevision) {
+        const preflight = await inspectProjectForEdits(orch.state.cwd)
+        if (preflight.eligible) orch.state.baselineRevision = preflight.headSha
+      }
+      orch.abortController.signal.throwIfAborted()
 
       for (const task of orch.state.plan.tasks) {
         orch.state.taskStatuses[task.id] = 'pending'
@@ -2060,6 +2236,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
 
       if (params.requireApproval) {
         orch.state.status = 'awaiting_approval'
+        orch.state.reviewRequestedAt = now()
         const approvalPromise = new Promise<boolean>((resolvePromise) => {
           orch.approvalResolver = resolvePromise
         })
@@ -2078,13 +2255,18 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         params.workerDefaultConfig?.provider ?? params.orchestratorConfig?.provider ?? 'claude'
       return await executeWavesAndVerify(orch, checked.waves, routings, fallbackProvider)
     } catch (err) {
+      if (orch.state.pauseRequestedAt !== undefined && orch.state.cancelRequestedAt === undefined) return orch.state
       orch.state.status =
-        orch.abortController.signal.aborted || orch.state.cancelRequestedAt !== undefined
+        !(err instanceof CheckpointWriteError) &&
+        (orch.abortController.signal.aborted || orch.state.cancelRequestedAt !== undefined)
           ? 'cancelled'
           : 'failed'
       orch.state.error = err instanceof Error ? err.message : String(err)
       orch.state.endedAt = now()
-      await publishAndFlush(orch)
+      await publishAndFlush(orch).catch((saveError) => {
+        console.error('[orchestrator] Could not persist run failure:', saveError)
+        deps.emitState?.(structuredClone(orch.state))
+      })
       return orch.state
     } finally {
       clearTimeout(runTimer)
@@ -2143,6 +2325,9 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
     }
 
     const approvedAt = now()
+    if (orch.state.reviewRequestedAt !== undefined) {
+      orch.state.reviewDwellMs = Math.max(0, approvedAt - orch.state.reviewRequestedAt)
+    }
     orch.state.authority = {
       mode: 'reviewed_plan',
       approvedCommands: dedupeCommands(orch.state.plan.verificationCommands),
@@ -2150,7 +2335,8 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       planDigest: computePlanDigest(orch.state.plan, orch.state.cwd),
       taskBindingsDigest: computeTaskBindingsDigest(orch.state.plan),
       approvalRevision: currentRevision + 1,
-      approvedAt
+      approvedAt,
+      acceptanceProfile: orch.state.acceptanceProfile
     }
     delete orch.state.requiresReviewReason
 
@@ -2174,6 +2360,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
     }
 
     orch.state.cancelRequestedAt ??= now()
+    delete orch.state.pauseRequestedAt
     orch.abortController.abort()
     publish(orch)
 
@@ -2210,14 +2397,8 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
     return true
   }
 
-  const cancelRunAsync = async (runId: string, timeoutMs = 5_000): Promise<boolean> => {
-    const orch = runs.get(runId)
-    if (!orch) return false
-    if (orch.state.status === 'completed') return false
-    if (orch.state.status !== 'cancelled') {
-      cancelRun(runId)
-    }
-
+  const drainRun = async (orch: ActiveOrchestration, timeoutMs: number): Promise<void> => {
+    const runId = orch.state.id
     const boundedTimeout = Math.max(20, timeoutMs)
     const waitWorkers = Promise.allSettled(Array.from(orch.workerPromises))
     const waitCompletion = Promise.allSettled([orch.completionPromise])
@@ -2237,12 +2418,19 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
 
     if (!poolDrained || raceWinner === 'timeout' || orch.cleanupUnconfirmed) {
       orch.state.cleanupRequiredReason ??= !poolDrained
-        ? 'Pool lease drain timed out during cancellation.'
+        ? 'Timed out waiting for the mission to release its execution leases.'
         : raceWinner === 'timeout'
-          ? 'Timed out waiting for worker cleanup during cancellation.'
+          ? 'Timed out waiting for worker cleanup.'
           : 'Worker cleanup could not be confirmed.'
     }
+  }
 
+  const cancelRunAsync = async (runId: string, timeoutMs = 5_000): Promise<boolean> => {
+    const orch = runs.get(runId)
+    if (!orch || orch.state.status === 'completed') return false
+    if (orch.state.status !== 'cancelled') cancelRun(runId)
+    if (orch.stopPromise) await orch.stopPromise
+    await drainRun(orch, timeoutMs)
     // Finalize any still-active attempts deterministically without waiting forever for a hung child.
     for (const [taskId, ctx] of Array.from(orch.activeWorkers.entries())) {
       const existing = orch.state.results[taskId]
@@ -2310,6 +2498,49 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
     return true
   }
 
+  const pauseRun = (runId: string, timeoutMs = 5_000): Promise<boolean> => {
+    const orch = runs.get(runId)
+    if (!orch || orch.state.cancelRequestedAt !== undefined) return Promise.resolve(false)
+    if (orch.stopPromise) return orch.stopPromise
+    if (!['planning', 'running', 'verifying'].includes(orch.state.status)) return Promise.resolve(false)
+    orch.state.pauseRequestedAt = now()
+    orch.abortController.abort()
+    const reason = 'Paused. Resume from the last accepted task.'
+    orch.stopPromise = (async () => {
+      await publishAndFlush(orch).catch((err) => {
+        console.error('[orchestrator] Could not persist pause request:', err)
+      })
+      await drainRun(orch, timeoutMs)
+      if (orch.state.cancelRequestedAt !== undefined || orch.state.status === 'completed') return false
+      for (const task of orch.state.plan.tasks) {
+        if (isTaskAccepted(orch.state.results[task.id])) continue
+        for (const attempt of orch.state.attemptHistory?.[task.id] ?? []) {
+          if (attempt.outcome !== undefined) continue
+          attempt.interruptedAt = now()
+          attempt.completedAt = attempt.interruptedAt
+          attempt.outcome = 'cancelled'
+          if (attempt.inbox) {
+            attempt.inbox.result = { status: 'cancelled', accepted: false, summary: reason }
+          }
+        }
+        delete orch.state.results[task.id]
+        orch.state.taskStatuses[task.id] = 'pending'
+      }
+      delete orch.state.pauseRequestedAt
+      delete orch.state.endedAt
+      orch.state.status = 'paused'
+      orch.state.error = orch.state.cleanupRequiredReason ?? reason
+      await publishAndFlush(orch)
+      for (const task of orch.state.plan.tasks) {
+        for (const attempt of orch.state.attemptHistory?.[task.id] ?? []) {
+          await projectTerminalAttempt(orch, task, attempt)
+        }
+      }
+      return true
+    })().finally(() => { orch.stopPromise = undefined })
+    return orch.stopPromise
+  }
+
   return {
     async initFromStore(): Promise<void> {
       if (!deps.checkpointStore) return
@@ -2318,10 +2549,17 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         if (!runs.has(saved.id)) {
           runs.set(saved.id, makeOrchestration(saved))
         }
+        const orch = runs.get(saved.id)!
+        for (const task of orch.state.plan.tasks) {
+          for (const attempt of orch.state.attemptHistory?.[task.id] ?? []) {
+            await projectTerminalAttempt(orch, task, attempt)
+          }
+        }
       }
     },
 
     startRun(params: StartOrchestrationParams): OrchestrationRunState {
+      if (params.acceptanceProfile) params = { ...params, requireApproval: true }
       const id = params.plan?.id || uuid()
       const initialPlan: OrchestrationPlan = params.plan ?? {
         id,
@@ -2349,10 +2587,19 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         results: {},
         startedAt: now(),
         formatVersion: 2,
-        authority
+        authority,
+        acceptanceProfile: params.acceptanceProfile,
+        ...(!params.plan ? {
+          planningInputs: {
+            orchestratorConfig: params.orchestratorConfig,
+            workerDefaultConfig: params.workerDefaultConfig,
+            requireApproval: params.requireApproval,
+            defaultVerificationCommands: params.defaultVerificationCommands
+          }
+        } : {})
       }
       const orch = makeOrchestration(initialState, {
-        acceptanceChecks: params.acceptanceChecks,
+        ...(params.acceptanceChecks ? { acceptanceChecks: params.acceptanceChecks } : {}),
         autoPromoteVerifiedEdits: params.autoPromoteVerifiedEdits,
         requireApproval: params.requireApproval
       })
@@ -2372,6 +2619,7 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         }
       }
       if (!orch) return null
+      if (orch.stopPromise) return structuredClone(orch.state)
 
       // Reject terminal or already-active runs.
       if (
@@ -2396,12 +2644,30 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         await publishAndFlush(orch)
         return structuredClone(orch.state)
       }
+      if (orch.state.stagedPromotion) return structuredClone(orch.state)
+
+      if (orch.state.status === 'paused' && orch.state.plan.tasks.length === 0 && orch.state.planningInputs) {
+        const planningInputs = orch.state.planningInputs
+        delete orch.state.error
+        delete orch.state.endedAt
+        orch.abortController = new AbortController()
+        orch.state.status = 'planning'
+        orch.completionPromise = runPipeline(orch, {
+          ...planningInputs,
+          chatId: orch.state.chatId,
+          cwd: orch.state.cwd,
+          goal: orch.state.plan.goal,
+          acceptanceProfile: orch.state.acceptanceProfile
+        })
+        return structuredClone(orch.state)
+      }
 
       // Revalidate CommandAuthority; missing or stale authority returns to awaiting_approval.
       const authCheck = isValidCommandAuthority(
         orch.state.authority,
         orch.state.plan,
-        orch.state.cwd
+        orch.state.cwd,
+        orch.state.acceptanceProfile
       )
       if (!authCheck.ok || orch.state.requiresReviewReason) {
         orch.state.status = 'awaiting_approval'
@@ -2410,6 +2676,16 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
           : 'Plan requires review before resuming.'
         await publishAndFlush(orch)
         return structuredClone(orch.state)
+      }
+      if (orch.state.acceptanceProfile) {
+        try {
+          await deps.validateAcceptanceProfile?.(orch.state.cwd, orch.state.acceptanceProfile)
+        } catch (err) {
+          orch.state.status = 'awaiting_approval'
+          orch.state.requiresReviewReason = err instanceof Error ? err.message : 'Review the verification profile.'
+          await publishAndFlush(orch)
+          return structuredClone(orch.state)
+        }
       }
 
       const checked = validatePlan(orch.state.plan)
@@ -2490,10 +2766,16 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       timer.unref?.()
       orch.completionPromise = executeWavesAndVerify(orch, checked.waves, routings, fallbackProvider)
         .catch(async (err) => {
-          orch.state.status = orch.abortController.signal.aborted ? 'cancelled' : 'failed'
+          if (orch.state.pauseRequestedAt !== undefined && orch.state.cancelRequestedAt === undefined) return orch.state
+          orch.state.status = orch.abortController.signal.aborted && !(err instanceof CheckpointWriteError)
+            ? 'cancelled'
+            : 'failed'
           orch.state.error = err instanceof Error ? err.message : String(err)
           orch.state.endedAt = now()
-          await publishAndFlush(orch)
+          await publishAndFlush(orch).catch((saveError) => {
+            console.error('[orchestrator] Could not persist resume failure:', saveError)
+            deps.emitState?.(structuredClone(orch.state))
+          })
           return orch.state
         })
         .finally(() => clearTimeout(timer))
@@ -2543,6 +2825,15 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
       if (orch.state.cleanupRequiredReason) {
         return { ok: false, error: orch.state.cleanupRequiredReason }
       }
+      const auth = isValidCommandAuthority(orch.state.authority, orch.state.plan, orch.state.cwd, orch.state.acceptanceProfile)
+      if (!auth.ok) return { ok: false, error: auth.reason }
+      if (orch.state.acceptanceProfile) {
+        try {
+          await deps.validateAcceptanceProfile?.(orch.state.cwd, orch.state.acceptanceProfile)
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : 'Could not verify the review profile.' }
+        }
+      }
 
       const acquireExclusiveLease = (): Promise<() => void> =>
         deps.pool.acquire({
@@ -2560,6 +2851,20 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
         hasJournal = false
       }
 
+      let bundle: StagedBundleFile
+      try {
+        const payload = await readFile(staged.patchBundlePath, 'utf8')
+        if (staged.bundleDigest && createHash('sha256').update(payload).digest('hex') !== staged.bundleDigest) {
+          return { ok: false, error: 'The staged patch changed after verification.' }
+        }
+        bundle = JSON.parse(payload) as StagedBundleFile
+        if (bundle.runId !== runId || bundle.baselineHead !== orch.state.baselineRevision) {
+          return { ok: false, error: 'The staged patch belongs to a different mission or baseline.' }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        return { ok: false, error: `Failed to read staged patch bundle: ${msg}` }
+      }
       let promoRes: Awaited<ReturnType<typeof promoteStagedPatch>>
       if (hasJournal) {
         promoRes = await resumePromotion({
@@ -2567,13 +2872,6 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
           acquireExclusiveLease
         })
       } else {
-        let bundle: StagedBundleFile
-        try {
-          bundle = JSON.parse(await readFile(staged.patchBundlePath, 'utf8')) as StagedBundleFile
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          return { ok: false, error: `Failed to read staged patch bundle: ${msg}` }
-        }
         promoRes = await promoteStagedPatch({
           projectRoot: orch.state.cwd,
           runId,
@@ -2659,6 +2957,13 @@ export function createOrchestratorCoordinator(deps: OrchestratorDeps): Orchestra
 
     cancelRun,
     cancelRunAsync,
+    pauseRun,
+
+    async pauseAllActive(timeoutMs = 5_000): Promise<void> {
+      await Promise.allSettled(Array.from(runs, ([runId]) => pauseRun(runId, timeoutMs)))
+      await pendingCheckpoint
+      await deps.checkpointStore?.flush()
+    },
 
     async cancelAllActive(timeoutMs = 5_000): Promise<void> {
       const activeIds: string[] = []

@@ -17,6 +17,8 @@ export interface CapabilityKeyInput {
   accountId: string
   role: RoleCapabilityKey
   workspaceIdentity?: string | null
+  launcherIdentity?: string
+  modelId?: string | null
 }
 
 export function capabilityCacheKey(input: CapabilityKeyInput): string {
@@ -25,7 +27,9 @@ export function capabilityCacheKey(input: CapabilityKeyInput): string {
     input.binaryVersion?.trim() || 'unknown',
     input.accountId.trim(),
     input.role,
-    input.workspaceIdentity?.trim() || 'global'
+    input.workspaceIdentity?.trim() || 'global',
+    input.launcherIdentity ?? '',
+    input.modelId?.trim() || 'auto'
   ]
   return parts.map((p) => encodeURIComponent(p)).join('|')
 }
@@ -469,7 +473,8 @@ export interface WorkerCapabilityStore {
 }
 
 export function createWorkerCapabilityStore(
-  initial?: Record<string, RoleCapabilityResult>
+  initial?: Record<string, RoleCapabilityResult>,
+  now: () => number = Date.now
 ): WorkerCapabilityStore {
   const map = new Map<string, RoleCapabilityResult>()
   if (initial) {
@@ -480,7 +485,12 @@ export function createWorkerCapabilityStore(
 
   return {
     get(keyInput) {
-      const hit = map.get(capabilityCacheKey(keyInput))
+      const key = capabilityCacheKey(keyInput)
+      const hit = map.get(key)
+      if (hit?.expiresAt !== undefined && hit.expiresAt <= now()) {
+        map.delete(key)
+        return null
+      }
       return hit ? { ...hit } : null
     },
     set(keyInput, result) {
@@ -521,6 +531,14 @@ export function createWorkerCapabilityStore(
       return removed
     },
     invalidateOnPermissionFailure(params) {
+      for (const [key, capability] of map) {
+        if (
+          capability.provider === params.provider &&
+          capability.accountId === params.accountId &&
+          capability.role === params.role &&
+          (capability.workspaceIdentity ?? null) === (params.workspaceIdentity ?? null)
+        ) map.delete(key)
+      }
       const classified = classifyCapabilityFailure(params.reason)
       const result: RoleCapabilityResult = {
         provider: params.provider,

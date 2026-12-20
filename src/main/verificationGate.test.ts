@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrchestrationTaskSpec } from '../shared/orchestration.ts'
 import {
+  collectAuditFileSnippets,
   computeWorkspaceDelta,
   enforceOwnedPaths,
   redactCommandOutput,
@@ -16,10 +17,40 @@ import {
   snapshotWorkspaceFiles,
   validateReadOnlyEvidence,
   verifyIntegratedPatches,
-  type StagedTaskPatch
+  type ReadOnlyEvidenceValidationResult,
+  type StagedTaskPatch,
+  type VerifyIntegratedPatchesResult
 } from './verificationGate.ts'
 
 const execFileAsync = promisify(execFile)
+
+test('scoped audit snippets exclude private, outside and truncated source evidence', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'mya-audit-excerpt-'))
+  try {
+    await mkdir(join(cwd, 'src'))
+    await writeFile(join(cwd, 'src', 'format.mjs'), 'first\nsecond\n' + 'x'.repeat(3_000) + '\nlast')
+    await writeFile(join(cwd, 'src', '.env.txt'), 'Excluded config')
+    await writeFile(join(cwd, 'outside.md'), 'Outside approved scope')
+    const task: OrchestrationTaskSpec = {
+      id: 'audit', title: 'Audit format', objective: 'Inspect the first two lines',
+      role: 'research_readonly', dependsOn: [], ownedPaths: ['src'],
+      relevantFiles: ['src/format.mjs', 'src/.env.txt', 'outside.md'], acceptanceCriteria: []
+    }
+    const suppliedSnippets = await collectAuditFileSnippets(cwd, task)
+    assert.deepEqual(suppliedSnippets, [{ path: 'src/format.mjs', content: 'first\nsecond', endLine: 2 }])
+    const validate = (ref: string): Promise<ReadOnlyEvidenceValidationResult> => validateReadOnlyEvidence({
+      cwd, task, suppliedSnippets,
+      evidence: {
+        inspectedPaths: ['src/format.mjs'],
+        findings: [{ path: 'src/format.mjs', observation: 'Line content', evidenceRef: ref }]
+      }
+    })
+    assert.equal((await validate('src/format.mjs:L2')).ok, true)
+    assert.equal((await validate('src/format.mjs:L4')).ok, false)
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
 
 async function git(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, { cwd, windowsHide: true })
@@ -381,6 +412,21 @@ test('validateReadOnlyEvidence verifies paths, evidenceRefs, clean audits, and s
     })
     assert.equal(synthValidRef.ok, true)
 
+    for (const [predecessor, expected] of [['audit-1', true], ['unaccepted-task', false]] as const) {
+      const citation = await validateReadOnlyEvidence({
+        cwd: repo, task: synthTask, acceptedPredecessors: ['audit-1'],
+        evidence: {
+          inspectedPaths: ['src/currency.ts'],
+          findings: [{
+            path: 'src/currency.ts', observation: 'From the scoped audit',
+            evidenceRef: `${predecessor}, src/currency.ts:L1`
+          }],
+          predecessorRefs: ['audit-1']
+        }
+      })
+      assert.equal(citation.ok, expected)
+    }
+
     const synthValidSummary = await validateReadOnlyEvidence({
       cwd: repo,
       task: synthTask,
@@ -531,6 +577,27 @@ test('verifyIntegratedPatches verifies two-module feature via immutable harness 
     assert.equal(delivered.deliveryEvidence.verdict, 'staged_pending_promotion')
     assert.equal(delivered.deliveryEvidence.acceptanceChecks[0]?.baselinePassed, false)
     assert.equal(delivered.deliveryEvidence.acceptanceChecks[0]?.integrationPassed, true)
+    const profile = { id: 'profile', label: 'Owner verification', revision: 1, sha256: 'a'.repeat(64) }
+    const runProfileCheck = (baselineUnavailable: boolean): Promise<VerifyIntegratedPatchesResult> => verifyIntegratedPatches({
+      projectRoot: repoDir, baselineHead, stagingRoot, runId: 'run-profile',
+      patches: [mathPatch, fmtPatch], approvedCommands: [],
+      acceptanceChecks: [{ id: profile.id, label: profile.label, source: 'immutable_harness', profile }],
+      async runAcceptanceProfile(input) {
+        assert.equal(input.profile.sha256, profile.sha256)
+        const source = await readFile(join(input.cwd, 'src', 'math.mjs'), 'utf8')
+        if (source.includes('export function clamp')) return { passed: true, outcome: 'passed', summary: 'Export found.' }
+        return baselineUnavailable
+          ? { passed: false, outcome: 'infrastructure_failure', summary: 'Node unavailable.' }
+          : { passed: false, outcome: 'assertion_failure', summary: 'Export missing.' }
+      }
+    })
+    const reviewed = await runProfileCheck(false)
+    assert.equal(reviewed.deliveryEvidence.verdict, 'staged_pending_promotion')
+    assert.equal(reviewed.deliveryEvidence.acceptanceChecks[0]?.baselineOutcome, 'assertion_failure')
+    assert.match(reviewed.diffPreview ?? '', /export function clamp/)
+    const unavailable = await runProfileCheck(true)
+    assert.equal(unavailable.deliveryEvidence.verdict, 'needs_human_verification')
+    assert.equal(unavailable.deliveryEvidence.acceptanceChecks[0]?.baselinePassed, undefined)
     assert.deepEqual(delivered.deliveryEvidence.validatedChangedPaths, [
       'src/math.mjs',
       'src/format.mjs'

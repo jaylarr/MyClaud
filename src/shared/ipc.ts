@@ -165,8 +165,10 @@ export const IpcChannel = {
   AccountsChanged: 'accounts:changed',
   AccountsAuthUrl: 'accounts:auth-url',
   OrchestrationStart: 'orchestration:start',
+  OrchestrationSelectVerificationProfile: 'orchestration:select-verification-profile',
   OrchestrationApprove: 'orchestration:approve',
   OrchestrationResume: 'orchestration:resume',
+  OrchestrationPause: 'orchestration:pause',
   OrchestrationCancel: 'orchestration:cancel',
   OrchestrationPromoteStaged: 'orchestration:promoteStaged',
   OrchestrationDiscardStaged: 'orchestration:discardStaged',
@@ -985,12 +987,17 @@ export type MyaApi = {
       orchestratorConfig?: AgentExecutionConfig
       workerDefaultConfig?: AgentExecutionConfig
       requireApproval?: boolean
+      verificationProfileId?: string
     }) => Promise<{ ok: true; state: OrchestrationRunState } | { ok: false; error: string }>
+    selectVerificationProfile: () => Promise<
+      { ok: true; profile: import('./orchestration').ProjectVerificationProfile | null } | { ok: false; error: string }
+    >
     approve: (
       runId: string,
       taskOverridesOrOpts?: Record<string, TaskTargetOverride> | OrchestrationApproveOptions
     ) => Promise<{ ok: boolean; error?: string }>
     resume: (runId: string) => Promise<OrchestrationRunState | null>
+    pause: (runId: string) => Promise<{ ok: boolean; error?: string }>
     cancel: (runId: string) => Promise<{ ok: boolean }>
     promoteStaged?: (
       runId: string

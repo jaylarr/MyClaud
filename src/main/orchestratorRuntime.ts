@@ -26,6 +26,7 @@ import {
   type TurnOutcome
 } from './cliProviders'
 import { extractToolReadPaths, normalizeCliToolName, type CliDiagnosticStage } from './cliStreamParser'
+import { resolveCodexSandboxLauncher, runCodexSandboxCommand } from './codexSandbox'
 import { sharedExecutionPool } from './executionPool'
 import {
   createOrchestratorCoordinator,
@@ -33,10 +34,12 @@ import {
   type WorkerRunResponse
 } from './orchestrator'
 import { createOrchestrationStore } from './orchestrationStore'
+import { checkVerificationProfile, runVerificationProfile } from './projectVerificationProfiles'
+import { providerChildEnv } from './providerAuth'
 import { createInputQueue, createMessageTracker } from './runInput'
 import { childEnv, claudeExecutable, loadSdk } from './sdk'
 import { getTestCommand } from './settings'
-import { endTask, startTask } from './tasks'
+import { getOrchestrationAttemptFloor, projectOrchestrationTask } from './tasks'
 import {
   capabilityCacheKey,
   createWorkerCapabilityStore,
@@ -57,7 +60,8 @@ function mapRoleToClaudeTools(
 const DESTRUCTIVE_SHELL_PATTERN =
   /(?:^|\s|;|&|\|)(?:rm\s+-[a-z]*r[a-z]*f\s+\/|rm\s+-rf\s+~|mkfs\.|dd\s+if=|shutdown\b|reboot\b|format\s+[a-z]:|del\s+\/[a-z]*s[a-z]*q\s+[a-z]:\\)/i
 
-const CAPABILITY_PROBE_TIMEOUT_MS = 20_000
+const CAPABILITY_PROBE_TIMEOUT_MS = 60_000
+const STAGING_ROOT = join(tmpdir(), 'mya-orch-staging')
 const PERMISSION_FAILURE_RE =
   /elevated windows sandbox|windows sandbox failed|createprocessasuserw|capability sid|access is denied|permission denied|eacces|eperm|rejected writes/i
 
@@ -287,8 +291,8 @@ async function runClaudeScopedTurn(params: {
 
   const buildUsage = (): TokenUsageSummary | undefined =>
     normalizeTokenUsage({
-      ...(inputTokens !== undefined ? { inputTokens } : {}),
-      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+      ...(inputTokens !== undefined ? { reportedInputTokens: inputTokens } : {}),
+      ...(cachedInputTokens !== undefined ? { cacheReadTokens: cachedInputTokens } : {}),
       ...(outputTokens !== undefined ? { outputTokens } : {}),
       ...(costUsd !== undefined ? { costUsd } : {})
     })
@@ -585,14 +589,49 @@ function turnOutcomeToWorkerResponse(res: TurnOutcome): WorkerRunResponse {
     outputText: res.replyText,
     ...(res.finalResponseText !== undefined ? { finalResponseText: res.finalResponseText } : {}),
     ...(toolReads ? { toolReads } : {}),
+    ...(res.diagnostic?.provider === 'agy' && !res.finalResponseText?.trim() && res.diagnostic.detail
+      ? { finalResultIssue: `${res.diagnostic.detail} Narrow the read scope or choose a different worker.` }
+      : {}),
     ...(hasResolvedModel ? { resolvedModel: res.resolvedModel } : {}),
     ...(usage ? { usage } : {})
   }
 }
 
 let cachedCoordinator: OrchestratorCoordinator | null = null
+const AUDIT_RESULT_SCHEMA = JSON.stringify({
+  type: 'object',
+  required: ['status', 'summary', 'changedFiles', 'verificationEvidence', 'blockers', 'handoffNotes', 'auditEvidence'],
+  properties: {
+    status: { type: 'string', enum: ['completed', 'failed', 'blocked'] },
+    summary: { type: 'string' },
+    changedFiles: { type: 'array', items: { type: 'string' }, maxItems: 0 },
+    verificationEvidence: { type: 'array', items: { type: 'string' } },
+    blockers: { type: 'array', items: { type: 'string' } },
+    handoffNotes: { type: 'string' },
+    auditEvidence: {
+      type: 'object',
+      required: ['inspectedPaths', 'findings', 'basis', 'predecessorRefs'],
+      properties: {
+        inspectedPaths: { type: 'array', items: { type: 'string' } },
+        findings: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['path', 'observation', 'evidenceRef'],
+            properties: {
+              path: { type: 'string' },
+              observation: { type: 'string' },
+              evidenceRef: { type: 'string' }
+            }
+          }
+        },
+        basis: { type: 'string' },
+        predecessorRefs: { type: 'array', items: { type: 'string' } }
+      }
+    }
+  }
+})
 let sharedCapabilityStore: WorkerCapabilityStore | null = null
-const endedInboxTaskIds = new Set<string>()
 const inFlightCapabilityChecks = new Map<
   string,
   Promise<{
@@ -600,6 +639,9 @@ const inFlightCapabilityChecks = new Map<
     reason?: string
     enforcedIsolation?: boolean
     usage?: TokenUsageSummary
+    probeMs?: number
+    retryable?: boolean
+    cleanupConfirmed?: boolean
   }>
 >()
 
@@ -612,7 +654,7 @@ export function getOrchestratorCoordinator(): OrchestratorCoordinator {
   cachedCoordinator ??= createOrchestratorCoordinator({
     pool: sharedExecutionPool,
     checkpointStore: createOrchestrationStore(join(app.getPath('userData'), 'orchestrations.json')),
-    stagingRoot: join(tmpdir(), 'mya-orch-staging'),
+    stagingRoot: STAGING_ROOT,
     nowMono: () => Math.round(performance.now()),
     listAccounts: async () => (await defaultAccountRegistry()).listRecords(),
     markAccountRateLimited: async (accountId, resetAt, message) => {
@@ -630,6 +672,14 @@ export function getOrchestratorCoordinator(): OrchestratorCoordinator {
       if (req.signal.aborted) {
         return { supported: false, reason: 'Capability check cancelled.', enforcedIsolation: false }
       }
+      if (req.role === 'workspace_edit_and_shell') {
+        return {
+          supported: false,
+          enforcedIsolation: false,
+          reason: 'Shell-capable executors are unavailable for missions. Use a scoped editor and reviewed host checks.'
+        }
+      }
+      const role = req.role
       const store = getWorkerCapabilityStore()
       const workspaceIdentity = await resolveWorkspaceIdentity(req.cwd)
       const binaryVersion = req.account.binaryVersion ?? null
@@ -649,15 +699,19 @@ export function getOrchestratorCoordinator(): OrchestratorCoordinator {
         workspaceIdentity,
         workspaceWritable
       })
+      const windowsCodex = process.platform === 'win32' && req.provider === 'codex'
+      const env = windowsCodex ? await providerChildEnv('codex', req.account.id) : null
+      const launcher = env ? await resolveCodexSandboxLauncher(env) : null
       const keyInput = {
         provider: req.provider,
         binaryVersion,
         accountId: req.account.id,
         role: req.role,
-        workspaceIdentity
+        workspaceIdentity,
+        launcherIdentity: launcher?.identity,
+        modelId: req.modelId ? stripProvider(req.modelId) : 'auto'
       }
       if (!local.supported) {
-        store.set(keyInput, local)
         return {
           supported: false,
           reason: local.reason,
@@ -670,30 +724,78 @@ export function getOrchestratorCoordinator(): OrchestratorCoordinator {
         return {
           supported: cached.supported,
           ...(cached.reason ? { reason: cached.reason } : {}),
-          enforcedIsolation: cached.supported
+          enforcedIsolation: windowsCodex && cached.supported,
+          retryable: cached.timedOut === true
         }
       }
 
-      if (process.platform !== 'win32' || req.role === 'research_readonly') {
-        return { supported: true, enforcedIsolation: true }
+      if (!windowsCodex) {
+        if (process.platform === 'win32' && req.role === 'workspace_edit') {
+          return {
+            supported: false,
+            enforcedIsolation: false,
+            reason: 'Windows scoped editing is available through a qualified Codex account.'
+          }
+        }
+        return { supported: true }
+      }
+      if (!launcher || !env) {
+        return { supported: false, reason: 'Codex CLI could not be resolved for this account.' }
       }
 
-      const cacheKey = capabilityCacheKey(keyInput)
+      const cacheKey = `${req.runId}:${capabilityCacheKey(keyInput)}`
       const existingFlight = inFlightCapabilityChecks.get(cacheKey)
       if (existingFlight) {
-        await existingFlight.catch(() => undefined)
-        const afterFlight = store.get(keyInput)
-        if (afterFlight) {
-          return {
-            supported: afterFlight.supported,
-            ...(afterFlight.reason ? { reason: afterFlight.reason } : {}),
-            enforcedIsolation: afterFlight.supported
-          }
+        const shared = await existingFlight
+        return {
+          supported: shared.supported,
+          reason: shared.reason,
+          enforcedIsolation: shared.enforcedIsolation,
+          retryable: shared.retryable,
+          cleanupConfirmed: shared.cleanupConfirmed
         }
       }
 
       const probePromise = (async () => {
-        const probeParentDir = join(tmpdir(), 'mya-cap-probes')
+        const startedAt = performance.now()
+        const duration = (): number => Math.round(performance.now() - startedAt)
+        const started = await runCodexSandboxCommand({
+          binary: launcher.binary,
+          cwd: req.cwd,
+          env,
+          role,
+          command: ['cmd.exe', '/d', '/c', 'echo', 'MYA_WORKER_START'],
+          timeoutMs: 5_000,
+          signal: req.signal
+        })
+        const ready = started.exitCode === 0 &&
+          started.output.split(/\r?\n/).some((line) => line.trim() === 'MYA_WORKER_START')
+        if (!ready || req.role === 'research_readonly') {
+          const supported = ready && !req.signal.aborted
+          const reason = supported ? undefined
+            : req.signal.aborted ? 'Capability check cancelled.'
+            : started.timedOut ? 'Codex MXC launcher timed out. Retry the capability check.'
+            : `Codex MXC launch failed: ${started.output.trim().slice(-400) || 'no startup marker returned'}`
+          if (!req.signal.aborted) {
+            store.set(keyInput, {
+              ...local,
+              stage: 'startup',
+              supported,
+              reason,
+              timedOut: started.timedOut,
+              expiresAt: Date.now() + (supported ? 600_000 : 30_000)
+            })
+          }
+          return {
+            supported,
+            reason,
+            enforcedIsolation: supported,
+            retryable: started.timedOut && started.cleanupConfirmed,
+            cleanupConfirmed: started.cleanupConfirmed,
+            probeMs: duration()
+          }
+        }
+        const probeParentDir = join(STAGING_ROOT, 'capability')
         await mkdir(probeParentDir, { recursive: true })
 
         const outcome = await probeWorkerCapability({
@@ -707,110 +809,60 @@ export function getOrchestratorCoordinator(): OrchestratorCoordinator {
           workspaceWritable,
           timeoutMs: CAPABILITY_PROBE_TIMEOUT_MS,
           runner: async (probeReq) => {
-            const linkedAc = new AbortController()
-            const onProbeAbort = (): void => linkedAc.abort()
-            const onCallerAbort = (): void => linkedAc.abort()
-            if (probeReq.signal.aborted || req.signal.aborted) linkedAc.abort()
-            probeReq.signal.addEventListener('abort', onProbeAbort, { once: true })
-            req.signal.addEventListener('abort', onCallerAbort, { once: true })
+            const { ctx, cleanup } = makeCliCtx({
+              runId: `cap-probe:${probeReq.account.id}`,
+              cwd: probeReq.probeDir,
+              accountId: probeReq.account.id,
+              signal: AbortSignal.any([req.signal, probeReq.signal])
+            })
             try {
-              if (req.provider === 'claude') {
-                const res = await runClaudeScopedTurn({
-                  cwd: probeReq.probeDir,
-                  prompt: probeReq.prompt,
-                  role: probeReq.role,
-                  ownedPaths: ['owned-write.txt'],
-                  accountId: probeReq.account.id,
-                  modelId: null,
-                  effort: null,
-                  signal: linkedAc.signal
-                })
-                return {
-                  ok: res.ok,
-                  outputText: res.finalResponseText || res.outputText,
-                  ...(res.error ? { error: res.error } : {}),
-                  ...(res.errorCode ? { errorCode: res.errorCode } : {}),
-                  ...(res.toolReads ? { toolReads: res.toolReads } : {}),
-                  ...(res.usage ? { usage: res.usage } : {}),
-                  timedOut: probeReq.signal.aborted && !req.signal.aborted
-                }
-              }
-
-              const { ctx, cleanup } = makeCliCtx({
-                runId: `cap-probe:${probeReq.account.id}`,
-                cwd: probeReq.probeDir,
+              const res = await runCodexTurn({
+                ctx,
                 accountId: probeReq.account.id,
-                signal: linkedAc.signal
+                role: probeReq.role,
+                ephemeral: true,
+                modelId: req.modelId ? stripProvider(req.modelId) : 'auto',
+                effort: 'low',
+                prompt: probeReq.prompt,
+                taskId: null,
+                threadId: null,
+                onThreadId: () => {}
               })
-              try {
-                const res =
-                  req.provider === 'codex'
-                    ? await runCodexTurn({
-                        ctx,
-                        accountId: probeReq.account.id,
-                        role: probeReq.role,
-                        ephemeral: true,
-                        modelId: 'auto',
-                        effort: 'auto',
-                        prompt: probeReq.prompt,
-                        taskId: null,
-                        threadId: null,
-                        onThreadId: () => {}
-                      })
-                    : await runGeminiTurn({
-                        ctx,
-                        accountId: probeReq.account.id,
-                        role: probeReq.role,
-                        modelId: 'auto',
-                        effort: 'auto',
-                        prompt: probeReq.prompt,
-                        taskId: null,
-                        sessionId: null,
-                        onSessionId: () => {}
-                      })
-                const usage = normalizeTokenUsage(res.usage)
-                const rawStage: CliDiagnosticStage | undefined = res.diagnostic?.stage
-                const probeStage: RoleCapabilityResult['stage'] | undefined =
-                  rawStage === 'pre_spawn' ||
-                  rawStage === 'startup' ||
-                  rawStage === 'tool_execution' ||
-                  rawStage === 'unknown'
-                    ? rawStage
-                    : rawStage
-                      ? 'unknown'
-                      : undefined
-                return {
-                  ok: res.ok,
-                  outputText: (res.finalResponseText ?? res.replyText) || '',
-                  ...(!res.ok ? { error: res.error.message, errorCode: res.error.code } : {}),
-                  ...(probeStage ? { stage: probeStage } : {}),
-                  ...(res.diagnostic?.osErrorCode
-                    ? { osErrorCode: res.diagnostic.osErrorCode }
-                    : {}),
-                  ...(res.diagnostic?.exitCode !== undefined
-                    ? { exitCode: res.diagnostic.exitCode }
-                    : {}),
-                  ...(res.toolReads ? { toolReads: res.toolReads } : {}),
-                  ...(usage ? { usage } : {}),
-                  timedOut: probeReq.signal.aborted && !req.signal.aborted
-                }
-              } finally {
-                cleanup()
+              const usage = normalizeTokenUsage(res.usage)
+              const rawStage: CliDiagnosticStage | undefined = res.diagnostic?.stage
+              const stage: RoleCapabilityResult['stage'] =
+                rawStage === 'pre_spawn' || rawStage === 'startup' || rawStage === 'tool_execution'
+                  ? rawStage
+                  : 'unknown'
+              return {
+                ok: res.ok,
+                outputText: res.finalResponseText ?? res.replyText ?? '',
+                ...(!res.ok ? { error: res.error.message, errorCode: res.error.code } : {}),
+                stage,
+                ...(res.diagnostic?.osErrorCode ? { osErrorCode: res.diagnostic.osErrorCode } : {}),
+                ...(res.diagnostic?.exitCode !== undefined ? { exitCode: res.diagnostic.exitCode } : {}),
+                ...(res.toolReads ? { toolReads: res.toolReads } : {}),
+                ...(usage ? { usage } : {}),
+                timedOut: probeReq.signal.aborted && !req.signal.aborted
               }
             } finally {
-              probeReq.signal.removeEventListener('abort', onProbeAbort)
-              req.signal.removeEventListener('abort', onCallerAbort)
+              cleanup()
             }
           }
         })
 
         if (!req.signal.aborted) {
-          store.set(keyInput, outcome.result)
+          store.set(keyInput, {
+            ...outcome.result,
+            expiresAt: Date.now() + (outcome.result.supported ? 600_000 : 30_000)
+          })
         }
         return {
           supported: outcome.result.supported,
           ...(outcome.result.reason ? { reason: outcome.result.reason } : {}),
           enforcedIsolation: outcome.result.supported,
+          retryable: outcome.result.timedOut === true,
+          probeMs: duration(),
           ...(outcome.usage ? { usage: outcome.usage } : {})
         }
       })().finally(() => {
@@ -820,25 +872,15 @@ export function getOrchestratorCoordinator(): OrchestratorCoordinator {
       inFlightCapabilityChecks.set(cacheKey, probePromise)
       return probePromise
     },
+    getInboxAttemptFloor: getOrchestrationAttemptFloor,
+    validateAcceptanceProfile: checkVerificationProfile,
+    runAcceptanceProfile: runVerificationProfile,
     onTaskLifecycle: async (ev) => {
       const inboxTaskId = `orch:${ev.runId}:${ev.task.id}:${ev.attemptId}`
       const provider: ProviderId | undefined = ev.provider ?? ev.task.target?.provider
       const agentName = ev.task.target?.agentName || `${provider ?? 'worker'} (${ev.accountLabel})`
-      if (ev.phase === 'start') {
-        if (endedInboxTaskIds.has(inboxTaskId)) return
-        await startTask({
-          id: inboxTaskId,
-          projectPath: ev.cwd,
-          sessionId: null,
-          chatId: ev.chatId || null,
-          ...(provider ? { provider } : {}),
-          agent: { name: agentName, scope: null, filePath: null },
-          description: ev.task.title,
-          prompt: ev.task.objective
-        }).catch(() => {})
-      } else if (ev.result) {
-        if (endedInboxTaskIds.has(inboxTaskId)) return
-        endedInboxTaskIds.add(inboxTaskId)
+      let terminal: { status: TaskEndStatus; report: string | null } | undefined
+      if (ev.phase === 'end' && ev.result) {
         const endStatus: TaskEndStatus =
           ev.result.status === 'completed' && ev.result.accepted !== false
             ? 'done'
@@ -852,13 +894,18 @@ export function getOrchestratorCoordinator(): OrchestratorCoordinator {
               : ev.result.parseReason
             : ev.result.summary || ev.result.parseReason || ''
         const report = rawReport.length > 2_000 ? `${rawReport.slice(0, 1_997)}...` : rawReport
-        await endTask(
-          inboxTaskId,
-          endStatus,
-          endStatus === 'stopped' ? null : report,
-          null
-        ).catch(() => {})
+        terminal = { status: endStatus, report: endStatus === 'stopped' ? null : report }
       }
+      await projectOrchestrationTask({
+        id: inboxTaskId,
+        projectPath: ev.cwd,
+        sessionId: null,
+        chatId: ev.chatId || null,
+        ...(provider ? { provider } : {}),
+        agent: { name: agentName, scope: null, filePath: null },
+        description: ev.task.title,
+        prompt: ev.task.objective
+      }, ev.createdAt, terminal)
     },
     getAgentRoutings: () => loadAgentRoutings(),
     defaultAccountByProvider: async () => {
@@ -1007,6 +1054,9 @@ export function getOrchestratorCoordinator(): OrchestratorCoordinator {
                 ctx,
                 accountId: req.account.id,
                 role: req.task.role,
+                ...(req.account.connectionMethod === 'agy_keyring' && req.task.role === 'research_readonly'
+                  ? { jsonSchema: AUDIT_RESULT_SCHEMA }
+                  : {}),
                 modelId,
                 effort: req.effort ?? 'auto',
                 prompt: req.prompt,
